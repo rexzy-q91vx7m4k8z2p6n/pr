@@ -1,5 +1,62 @@
 #!/bin/bash
 
+# ---- White Admin: helper PHP + daftar ID (diatur di Protect Setting / pr17) ----
+rx_white_helper() {
+  local ROOT="$1" H W OWN
+  [ -d "$ROOT/app" ] || return 0
+  H="$ROOT/app/Helpers/RexzzyWhite.php"
+  W="$ROOT/storage/app/rexzzy-whiteadmin.txt"
+  mkdir -p "$ROOT/app/Helpers" 2>/dev/null
+  cat > "$H" <<'RXWHITEPHP'
+<?php
+
+namespace Pterodactyl\Helpers;
+
+/**
+ * Daftar white admin (diatur lewat Protect Setting). ID 1 selalu termasuk.
+ */
+final class RexzzyWhite
+{
+    public static function ids(): array
+    {
+        $ids = [1];
+
+        try {
+            $path = storage_path('app/rexzzy-whiteadmin.txt');
+            if (is_file($path) && is_readable($path)) {
+                $parts = preg_split('/[\s,;]+/', (string) file_get_contents($path), -1, PREG_SPLIT_NO_EMPTY);
+                if (is_array($parts)) {
+                    foreach ($parts as $part) {
+                        if (ctype_digit($part) && (int) $part > 0) {
+                            $ids[] = (int) $part;
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            // pakai ID 1 saja
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    public static function is($id): bool
+    {
+        return in_array((int) $id, self::ids(), true);
+    }
+}
+RXWHITEPHP
+  [ -f "$W" ] || printf '1' > "$W" 2>/dev/null
+  OWN="$(stat -c '%U:%G' "$ROOT/app" 2>/dev/null)"
+  if [ -n "$OWN" ]; then chown "$OWN" "$H" "$W" 2>/dev/null; fi
+  chmod 644 "$H" 2>/dev/null
+  chmod 664 "$W" 2>/dev/null
+  return 0
+}
+
+rx_white_helper "/var/www/pterodactyl"
+
+
 REMOTE_PATH="/var/www/pterodactyl/resources/views/layouts/admin.blade.php"
 BACKUP_PATH="/var/www/pterodactyl/resources/views/layouts/admin.blade.php.bak.$(date +%s)"
 
@@ -75,6 +132,16 @@ cat > "$REMOTE_PATH" <<'EOF'
 </head>
 
 <body class="hold-transition skin-blue fixed sidebar-mini">
+@php
+    $rxIsWhite = (int) Auth::user()->id === 1;
+    try {
+        if (class_exists('\\Pterodactyl\\Helpers\\RexzzyWhite')) {
+            $rxIsWhite = \Pterodactyl\Helpers\RexzzyWhite::is(Auth::user()->id);
+        }
+    } catch (\Throwable $rxE) {
+        $rxIsWhite = (int) Auth::user()->id === 1;
+    }
+@endphp
 <div class="wrapper">
 
 <header class="main-header">
@@ -135,7 +202,7 @@ cat > "$REMOTE_PATH" <<'EOF'
 </li>
 
 {{-- Settings - HANYA DIKUNCI JIKA BUKAN ADMIN ID 1 --}}
-@if(Auth::user()->id != 1)
+@if(! $rxIsWhite)
 <li class="disabled-menu">
     <a href="#" onclick="return false;">
         <i class="fa fa-wrench"></i> <span>Settings</span>
@@ -150,17 +217,26 @@ cat > "$REMOTE_PATH" <<'EOF'
 </li>
 @endif
 
-{{-- Application API - TIDAK DIKUNCI (bisa diakses semua admin) --}}
+{{-- Application API - HANYA DIKUNCI JIKA BUKAN ADMIN ID 1 --}}
+@if(! $rxIsWhite)
+<li class="disabled-menu">
+    <a href="#" onclick="return false;">
+        <i class="fa fa-gamepad"></i> <span>Application API</span>
+        <i class="fa fa-shield menu-shield-icon"></i>
+    </a>
+</li>
+@else
 <li class="{{ ! str_starts_with(Route::currentRouteName(), 'admin.api') ?: 'active' }}">
     <a href="{{ route('admin.api.index') }}">
         <i class="fa fa-gamepad"></i> <span>Application API</span>
     </a>
 </li>
+@endif
 
 <li class="header">MANAGEMENT</li>
 
 {{-- Databases - HANYA DIKUNCI JIKA BUKAN ADMIN ID 1 --}}
-@if(Auth::user()->id != 1)
+@if(! $rxIsWhite)
 <li class="disabled-menu">
     <a href="#" onclick="return false;">
         <i class="fa fa-database"></i> <span>Databases</span>
@@ -176,7 +252,7 @@ cat > "$REMOTE_PATH" <<'EOF'
 @endif
 
 {{-- Locations - HANYA DIKUNCI JIKA BUKAN ADMIN ID 1 --}}
-@if(Auth::user()->id != 1)
+@if(! $rxIsWhite)
 <li class="disabled-menu">
     <a href="#" onclick="return false;">
         <i class="fa fa-globe"></i> <span>Locations</span>
@@ -192,7 +268,7 @@ cat > "$REMOTE_PATH" <<'EOF'
 @endif
 
 {{-- Nodes - HANYA DIKUNCI JIKA BUKAN ADMIN ID 1 --}}
-@if(Auth::user()->id != 1)
+@if(! $rxIsWhite)
 <li class="disabled-menu">
     <a href="#" onclick="return false;">
         <i class="fa fa-sitemap"></i> <span>Nodes</span>
@@ -224,7 +300,7 @@ cat > "$REMOTE_PATH" <<'EOF'
 <li class="header">SERVICE MANAGEMENT</li>
 
 {{-- Mounts - HANYA DIKUNCI JIKA BUKAN ADMIN ID 1 --}}
-@if(Auth::user()->id != 1)
+@if(! $rxIsWhite)
 <li class="disabled-menu">
     <a href="#" onclick="return false;">
         <i class="fa fa-magic"></i> <span>Mounts</span>
@@ -240,7 +316,7 @@ cat > "$REMOTE_PATH" <<'EOF'
 @endif
 
 {{-- Nests - HANYA DIKUNCI JIKA BUKAN ADMIN ID 1 --}}
-@if(Auth::user()->id != 1)
+@if(! $rxIsWhite)
 <li class="disabled-menu">
     <a href="#" onclick="return false;">
         <i class="fa fa-th-large"></i> <span>Nests</span>
@@ -348,6 +424,7 @@ echo "👑 ADMIN ID 1: Semua menu bisa diakses (tidak ada yang dikunci)"
 echo ""
 echo "🔒 USER LAIN (bukan ID 1): Menu yang DIKUNCI:"
 echo "   ❌ Settings"
+echo "   ❌ Application API"
 echo "   ❌ Databases"
 echo "   ❌ Locations"
 echo "   ❌ Nodes"
@@ -356,7 +433,6 @@ echo "   ❌ Nests"
 echo ""
 echo "📌 MENU YANG BISA DIGUNAKAN SEMUA USER:"
 echo "   ✅ Overview"
-echo "   ✅ Application API (TIDAK DIKUNCI)"
 echo "   ✅ Servers"
 echo "   ✅ Users"
 echo ""
