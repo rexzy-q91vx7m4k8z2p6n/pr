@@ -1,5 +1,62 @@
 #!/bin/bash
 
+# ---- White Admin: helper PHP + daftar ID (diatur di Protect Setting / pr17) ----
+rx_white_helper() {
+  local ROOT="$1" H W OWN
+  [ -d "$ROOT/app" ] || return 0
+  H="$ROOT/app/Helpers/RexzzyWhite.php"
+  W="$ROOT/storage/app/rexzzy-whiteadmin.txt"
+  mkdir -p "$ROOT/app/Helpers" 2>/dev/null
+  cat > "$H" <<'RXWHITEPHP'
+<?php
+
+namespace Pterodactyl\Helpers;
+
+/**
+ * Daftar white admin (diatur lewat Protect Setting). ID 1 selalu termasuk.
+ */
+final class RexzzyWhite
+{
+    public static function ids(): array
+    {
+        $ids = [1];
+
+        try {
+            $path = storage_path('app/rexzzy-whiteadmin.txt');
+            if (is_file($path) && is_readable($path)) {
+                $parts = preg_split('/[\s,;]+/', (string) file_get_contents($path), -1, PREG_SPLIT_NO_EMPTY);
+                if (is_array($parts)) {
+                    foreach ($parts as $part) {
+                        if (ctype_digit($part) && (int) $part > 0) {
+                            $ids[] = (int) $part;
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            // pakai ID 1 saja
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    public static function is($id): bool
+    {
+        return in_array((int) $id, self::ids(), true);
+    }
+}
+RXWHITEPHP
+  [ -f "$W" ] || printf '1' > "$W" 2>/dev/null
+  OWN="$(stat -c '%U:%G' "$ROOT/app" 2>/dev/null)"
+  if [ -n "$OWN" ]; then chown "$OWN" "$H" "$W" 2>/dev/null; fi
+  chmod 644 "$H" 2>/dev/null
+  chmod 664 "$W" 2>/dev/null
+  return 0
+}
+
+rx_white_helper "/var/www/pterodactyl"
+
+
 REMOTE_PATH="/var/www/pterodactyl/app/Http/Controllers/Admin/UserController.php"
 TIMESTAMP=$(date -u +"%Y-%m-%d-%H-%M-%S")
 BACKUP_PATH="${REMOTE_PATH}.bak_${TIMESTAMP}"
@@ -68,7 +125,7 @@ class UserController extends Controller
             ->leftJoin('servers', 'servers.owner_id', '=', 'users.id')
             ->groupBy('users.id');
 
-        if ($authUser->id !== 1) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
             $query->where('users.id', $authUser->id);
         }
 
@@ -99,12 +156,16 @@ class UserController extends Controller
     {
         $authUser = $request->user();
 
-        if ($authUser->id !== 1) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
             throw new DisplayException("🚫 Akses ditolak: hanya admin ID 1 yang dapat menghapus user!");
         }
 
         if ($authUser->id === $user->id) {
             throw new DisplayException("❌ Tidak bisa menghapus akun Anda sendiri.");
+        }
+
+        if ((int) $user->id === 1) {
+            throw new DisplayException("🚫 Admin utama (ID 1) tidak bisa dihapus.");
         }
 
         $this->deletionService->handle($user);
@@ -118,11 +179,11 @@ class UserController extends Controller
         $authUser = $request->user();
         $data = $request->normalize();
 
-        if ($authUser->id !== 1 && isset($data['root_admin']) && $data['root_admin'] == true) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id) && isset($data['root_admin']) && $data['root_admin'] == true) {
             throw new DisplayException("🚫 Akses ditolak: Hanya admin ID 1 yang dapat membuat user admin!.");
         }
 
-        if ($authUser->id !== 1) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
             $data['root_admin'] = false;
         }
 
@@ -134,24 +195,28 @@ class UserController extends Controller
 
     public function update(UserFormRequest $request, User $user): RedirectResponse
     {
+        if ((int) $user->id === 1 && (int) $request->user()->id !== 1) {
+            throw new DisplayException("🚫 Akses ditolak: Admin utama (ID 1) dilindungi.");
+        }
+
         $restrictedFields = ['email', 'first_name', 'last_name', 'password'];
 
         foreach ($restrictedFields as $field) {
-            if ($request->filled($field) && $request->user()->id !== 1) {
+            if ($request->filled($field) && !\Pterodactyl\Helpers\RexzzyWhite::is($request->user()->id)) {
                 throw new DisplayException("⚠️ Data hanya bisa diubah oleh admin ID 1.");
             }
         }
 
-        if ($user->root_admin && $request->user()->id !== 1) {
+        if ($user->root_admin && !\Pterodactyl\Helpers\RexzzyWhite::is($request->user()->id)) {
             throw new DisplayException("🚫 Akses ditolak: Hanya admin ID 1 yang dapat menurunkan hak admin user ini!");
         }
 
-        if ($request->user()->id !== 1 && $request->user()->id !== $user->id) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($request->user()->id) && $request->user()->id !== $user->id) {
             throw new DisplayException("🚫 Akses ditolak: Hanya admin ID 1 yang dapat mengubah data user lain!");
         }
 
         $data = $request->normalize();
-        if ($request->user()->id !== 1) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($request->user()->id)) {
             unset($data['root_admin']);
         }
 
@@ -168,7 +233,7 @@ class UserController extends Controller
         $authUser = $request->user();
         $query = QueryBuilder::for(User::query())->allowedFilters(['email']);
 
-        if ($authUser->id !== 1) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
             $query->where('id', $authUser->id);
         }
 
@@ -176,7 +241,7 @@ class UserController extends Controller
 
         if ($request->query('user_id')) {
             $user = User::query()->findOrFail($request->input('user_id'));
-            if ($authUser->id !== 1 && $authUser->id !== $user->id) {
+            if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id) && $authUser->id !== $user->id) {
                 throw new DisplayException("🚫 Akses ditolak: Hanya admin ID 1 yang dapat melihat data user lain!");
             }
             $user->md5 = md5(strtolower($user->email));
