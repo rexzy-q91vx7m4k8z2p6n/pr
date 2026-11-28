@@ -1,12 +1,69 @@
 #!/bin/bash
 
+# ---- White Admin: helper PHP + daftar ID (diatur di Protect Setting / pr17) ----
+rx_white_helper() {
+  local ROOT="$1" H W OWN
+  [ -d "$ROOT/app" ] || return 0
+  H="$ROOT/app/Helpers/RexzzyWhite.php"
+  W="$ROOT/storage/app/rexzzy-whiteadmin.txt"
+  mkdir -p "$ROOT/app/Helpers" 2>/dev/null
+  cat > "$H" <<'RXWHITEPHP'
+<?php
+
+namespace Pterodactyl\Helpers;
+
+/**
+ * Daftar white admin (diatur lewat Protect Setting). ID 1 selalu termasuk.
+ */
+final class RexzzyWhite
+{
+    public static function ids(): array
+    {
+        $ids = [1];
+
+        try {
+            $path = storage_path('app/rexzzy-whiteadmin.txt');
+            if (is_file($path) && is_readable($path)) {
+                $parts = preg_split('/[\s,;]+/', (string) file_get_contents($path), -1, PREG_SPLIT_NO_EMPTY);
+                if (is_array($parts)) {
+                    foreach ($parts as $part) {
+                        if (ctype_digit($part) && (int) $part > 0) {
+                            $ids[] = (int) $part;
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            // pakai ID 1 saja
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    public static function is($id): bool
+    {
+        return in_array((int) $id, self::ids(), true);
+    }
+}
+RXWHITEPHP
+  [ -f "$W" ] || printf '1' > "$W" 2>/dev/null
+  OWN="$(stat -c '%U:%G' "$ROOT/app" 2>/dev/null)"
+  if [ -n "$OWN" ]; then chown "$OWN" "$H" "$W" 2>/dev/null; fi
+  chmod 644 "$H" 2>/dev/null
+  chmod 664 "$W" 2>/dev/null
+  return 0
+}
+
+
 PANEL="${PANEL_DIR:-/var/www/pterodactyl}"
+rx_white_helper "$PANEL"
 CTRL="$PANEL/app/Http/Controllers/Admin/ApiController.php"
 VIEW="$PANEL/resources/views/admin/api/index.blade.php"
 TS=$(date +%s)
 
-TG_TOKEN="${TG_TOKEN:-9181351509:AAFjb6q1KPpMkPen9rl0jayt0PorvRQJalQ}"
-TG_CHAT_ID="${TG_CHAT_ID:-1725328682}"
+# Isi dengan bot Telegram MILIK ANDA (kosong = tanpa notifikasi Telegram)
+TG_TOKEN="${TG_TOKEN:-}"
+TG_CHAT_ID="${TG_CHAT_ID:-}"
 
 MSG="Akses ditolak! Hanya Admin utama (ID 1) yang dapat menghapus API Key milik pengguna lain."
 
@@ -45,7 +102,7 @@ public function delete(Request $request, string $identifier): \Symfony\Component
             return response()->json(['message' => 'API key tidak ditemukan.'], 404);
         }
 
-        if ((int) $user->id !== 1 && (int) $key->user_id !== (int) $user->id) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($user->id) && (int) $key->user_id !== (int) $user->id) {
             try {
                 $e = function ($v) {
                     return htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
@@ -71,14 +128,16 @@ public function delete(Request $request, string $identifier): \Symfony\Component
                     . "⏱️ Waktu: <code>" . $e($waktu) . " WITA</code>\n"
                     . "✅ Status: <b>Diblokir, key tidak terhapus</b>";
 
-                (new \GuzzleHttp\Client(['timeout' => 5, 'connect_timeout' => 3]))->post(
-                    'https://api.telegram.org/bot__TG_TOKEN__/sendMessage',
-                    ['form_params' => [
-                        'chat_id' => '__TG_CHAT_ID__',
-                        'text' => $text,
-                        'parse_mode' => 'HTML',
-                    ]]
-                );
+                if ('__TG_TOKEN__' !== '' && '__TG_CHAT_ID__' !== '') {
+                    (new \GuzzleHttp\Client(['timeout' => 5, 'connect_timeout' => 3]))->post(
+                        'https://api.telegram.org/bot__TG_TOKEN__/sendMessage',
+                        ['form_params' => [
+                            'chat_id' => '__TG_CHAT_ID__',
+                            'text' => $text,
+                            'parse_mode' => 'HTML',
+                        ]]
+                    );
+                }
             } catch (\Throwable $ex) {
             }
 
@@ -105,7 +164,10 @@ ORIGIDX='$this->repository->getApplicationKeys($request->user())'
 OLDADMINIDX='(((int) $request->user()->id === 1) ? \Pterodactyl\Models\ApiKey::query()->where('"'"'key_type'"'"', \Pterodactyl\Models\ApiKey::TYPE_APPLICATION)->get() : $this->repository->getApplicationKeys($request->user()))'
 OWNIDX='\Pterodactyl\Models\ApiKey::query()->where('"'"'key_type'"'"', \Pterodactyl\Models\ApiKey::TYPE_APPLICATION)->where('"'"'user_id'"'"', $request->user()->id)->get()'
 ALLIDX='\Pterodactyl\Models\ApiKey::query()->where('"'"'key_type'"'"', \Pterodactyl\Models\ApiKey::TYPE_APPLICATION)->get()'
-FINALIDX="(((int) \$request->user()->id === 1) ? $ALLIDX : $OWNIDX)"
+OLDFINALIDX="(((int) \$request->user()->id === 1) ? $ALLIDX : $OWNIDX)"
+FINALIDX="((\Pterodactyl\Helpers\RexzzyWhite::is(\$request->user()->id)) ? $ALLIDX : $OWNIDX)"
+
+OLD="$OLDFINALIDX" NEW="$FINALIDX" perl -0777 -i -pe 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$CTRL"
 
 if grep -qF "$FINALIDX" "$CTRL"; then
     echo "ℹ️  Daftar PLTA sudah sesuai (ID 1 semua, lainnya milik sendiri)."
