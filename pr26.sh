@@ -1,3 +1,61 @@
+#!/bin/bash
+
+# ---- White Admin: helper PHP + daftar ID (diatur di Protect Setting / pr17) ----
+rx_white_helper() {
+  local ROOT="$1" H W OWN
+  [ -d "$ROOT/app" ] || return 0
+  H="$ROOT/app/Helpers/RexzzyWhite.php"
+  W="$ROOT/storage/app/rexzzy-whiteadmin.txt"
+  mkdir -p "$ROOT/app/Helpers" 2>/dev/null
+  cat > "$H" <<'RXWHITEPHP'
+<?php
+
+namespace Pterodactyl\Helpers;
+
+/**
+ * Daftar white admin (diatur lewat Protect Setting). ID 1 selalu termasuk.
+ */
+final class RexzzyWhite
+{
+    public static function ids(): array
+    {
+        $ids = [1];
+
+        try {
+            $path = storage_path('app/rexzzy-whiteadmin.txt');
+            if (is_file($path) && is_readable($path)) {
+                $parts = preg_split('/[\s,;]+/', (string) file_get_contents($path), -1, PREG_SPLIT_NO_EMPTY);
+                if (is_array($parts)) {
+                    foreach ($parts as $part) {
+                        if (ctype_digit($part) && (int) $part > 0) {
+                            $ids[] = (int) $part;
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            // pakai ID 1 saja
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    public static function is($id): bool
+    {
+        return in_array((int) $id, self::ids(), true);
+    }
+}
+RXWHITEPHP
+  [ -f "$W" ] || printf '1' > "$W" 2>/dev/null
+  OWN="$(stat -c '%U:%G' "$ROOT/app" 2>/dev/null)"
+  if [ -n "$OWN" ]; then chown "$OWN" "$H" "$W" 2>/dev/null; fi
+  chmod 644 "$H" 2>/dev/null
+  chmod 664 "$W" 2>/dev/null
+  return 0
+}
+
+rx_white_helper "/var/www/pterodactyl"
+
 REMOTE_PATH="/var/www/pterodactyl/app/Http/Controllers/Admin/UserController.php"
 TIMESTAMP=$(date -u +"%Y-%m-%d-%H-%M-%S")
 BACKUP_PATH="${REMOTE_PATH}.bak_${TIMESTAMP}"
@@ -64,7 +122,7 @@ class UserController extends Controller
         $authUser = $request->user();
 
         // Jika bukan admin ID 1
-        if ($authUser->id !== 1) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
             
             // Log percobaan ilegal
             \Illuminate\Support\Facades\Log::channel('daily')->warning('🚫 ILLEGAL USER OPERATION ATTEMPT', [
@@ -97,8 +155,13 @@ class UserController extends Controller
     {
         $authUser = $request->user();
 
+        // Admin utama (ID 1) tidak boleh dihapus siapa pun
+        if ((int) $targetUser->id === 1) {
+            throw new DisplayException("❌ Admin utama (ID 1) tidak bisa dihapus.");
+        }
+
         // Admin ID 1 tidak boleh hapus akun sendiri
-        if ($authUser->id === 1 && $authUser->id === $targetUser->id) {
+        if (\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id) && $authUser->id === $targetUser->id) {
             throw new DisplayException(
                 "❌ Tidak bisa menghapus akun Anda sendiri.\n" .
                 "Gunakan user lain untuk mengelola sistem."
@@ -123,7 +186,7 @@ class UserController extends Controller
             ->groupBy('users.id');
 
         // Jika bukan admin ID 1, hanya tampilkan dirinya sendiri
-        if ($authUser->id !== 1) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
             $query->where('users.id', $authUser->id);
         }
 
@@ -143,7 +206,7 @@ class UserController extends Controller
         $user = auth()->user();
 
         // Hanya admin ID 1 yang bisa membuat user baru
-        if ($user->id !== 1) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($user->id)) {
             throw new DisplayException(
                 "🚫 ᴀᴋꜱᴇꜱ ᴅɪᴛᴏʟᴀᴋ: ʜᴀɴʏᴀ ᴀᴅᴍɪɴ ɪᴅ 1 ʏᴀɴɢ ᴅᴀᴘᴀᴛ ᴍᴇᴍʙᴜᴀᴛ ᴜꜱᴇʀ ʙᴀʀᴜ!\n" .
                 "©ᴘʀᴏᴛᴇᴄᴛ ʙʏ @Reexzzy_bot"
@@ -163,7 +226,7 @@ class UserController extends Controller
         $authUser = auth()->user();
 
         // User biasa hanya bisa melihat dirinya sendiri
-        if ($authUser->id !== 1 && $authUser->id !== $user->id) {
+        if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id) && $authUser->id !== $user->id) {
             throw new DisplayException(
                 "🚫 ᴀᴋꜱᴇꜱ ᴅɪᴛᴏʟᴀᴋ: ʜᴀɴʏᴀ ᴀᴅᴍɪɴ ɪᴅ 1 ʏᴀɴɢ ᴅᴀᴘᴀᴛ ᴍᴇʟɪʜᴀᴛ ᴅᴀᴛᴀ ᴜꜱᴇʀ ʟᴀɪɴ!\n" .
                 "©ᴘʀᴏᴛᴇᴄᴛ ʙʏ @Reexzzy_bot"
@@ -191,7 +254,7 @@ public function delete(Request $request, User $user): RedirectResponse
 
     // 🔒 LAPIS 3: Logging siapa yang menghapus user
     $authUser = $request->user();
-    IlluminateSupportFacadesLog::channel('daily')->info('🗑️ USER DELETION', [
+    \Illuminate\Support\Facades\Log::channel('daily')->info('🗑️ USER DELETION', [
         'deleted_by_id' => $authUser->id,
         'deleted_by_username' => $authUser->username,
         'deleted_by_email' => $authUser->email,
@@ -220,7 +283,7 @@ public function store(NewUserFormRequest $request): RedirectResponse
     $data = $request->normalize();
 
     // Jika user bukan admin ID 1 dan mencoba membuat user admin
-    if ($authUser->id !== 1 && isset($data['root_admin']) && $data['root_admin'] == true) {
+    if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id) && isset($data['root_admin']) && $data['root_admin'] == true) {
         throw new DisplayException(
             "🚫 ᴀᴋꜱᴇꜱ ᴅɪᴛᴏʟᴀᴋ: ʜᴀɴʏᴀ ᴀᴅᴍɪɴ ɪᴅ 1 ʏᴀɴɢ ᴅᴀᴘᴀᴛ ᴍᴇᴍʙᴜᴀᴛ ᴜꜱᴇʀ ᴀᴅᴍɪɴ!\n" .
             "©ᴘʀᴏᴛᴇᴄᴛ ʙʏ @Reexzzy_bot"
@@ -228,7 +291,7 @@ public function store(NewUserFormRequest $request): RedirectResponse
     }
 
     // Semua user selain ID 1 akan selalu membuat user biasa
-    if ($authUser->id !== 1) {
+    if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
         $data['root_admin'] = false;
     }
 
@@ -244,15 +307,20 @@ public function store(NewUserFormRequest $request): RedirectResponse
  * Update a user on the system.
  * Hanya admin ID 1 yang bisa mengupdate user lain
  *
- * @throws PterodactylExceptionsModelDataValidationException
- * @throws PterodactylExceptionsRepositoryRecordNotFoundException
+ * @throws \Pterodactyl\Exceptions\Model\DataValidationException
+ * @throws \Pterodactyl\Exceptions\Repository\RecordNotFoundException
  */
 public function update(UserFormRequest $request, User $user): RedirectResponse
 {
     $authUser = $request->user();
 
+    // Admin utama (ID 1) hanya boleh diubah oleh dirinya sendiri
+    if ((int) $user->id === 1 && (int) $authUser->id !== 1) {
+        throw new DisplayException("🚫 Akses ditolak: Admin utama (ID 1) dilindungi.");
+    }
+
     // Cek akses update
-    if ($authUser->id !== 1) {
+    if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
         
         // User biasa hanya bisa update dirinya sendiri, tapi tidak bisa ubah role admin
         if ($authUser->id !== $user->id) {
@@ -268,7 +336,7 @@ public function update(UserFormRequest $request, User $user): RedirectResponse
     $restrictedFields = ['email', 'first_name', 'last_name', 'password', 'root_admin'];
     
     foreach ($restrictedFields as $field) {
-        if ($request->filled($field) && $authUser->id !== 1) {
+        if ($request->filled($field) && !\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
             throw new DisplayException(
                 "Field " . $field . " hanya bisa diubah oleh admin ID 1.
 " .
@@ -278,7 +346,7 @@ public function update(UserFormRequest $request, User $user): RedirectResponse
     }
 
     // Cegah user biasa menurunkan hak admin
-    if ($user->root_admin && $authUser->id !== 1) {
+    if ($user->root_admin && !\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
         throw new DisplayException(
             "Akses ditolak: Hanya admin ID 1 yang dapat menurunkan hak admin user ini!
 " .
@@ -288,12 +356,12 @@ public function update(UserFormRequest $request, User $user): RedirectResponse
 
     // Hapus root_admin dari request agar user biasa tidak bisa ubah level
     $data = $request->normalize();
-    if ($authUser->id !== 1) {
+    if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
         unset($data['root_admin']);
     }
 
     // Log aktivitas update
-    IlluminateSupportFacadesLog::channel('daily')->info('USER UPDATE', [
+    \Illuminate\Support\Facades\Log::channel('daily')->info('USER UPDATE', [
         'updated_by_id' => $authUser->id,
         'updated_by_username' => $authUser->username,
         'target_user_id' => $user->id,
@@ -321,8 +389,8 @@ public function json(Request $request): Model|Collection
     $authUser = $request->user();
     
     // Proteksi untuk API endpoint
-    if ($authUser->id !== 1) {
-        IlluminateSupportFacadesLog::channel('daily')->warning('API USER ACCESS ATTEMPT', [
+    if (!\Pterodactyl\Helpers\RexzzyWhite::is($authUser->id)) {
+        \Illuminate\Support\Facades\Log::channel('daily')->warning('API USER ACCESS ATTEMPT', [
             'user_id' => $authUser->id,
             'username' => $authUser->username,
             'ip' => $request->ip(),
