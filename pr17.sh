@@ -4347,3 +4347,564 @@ echo "📂 Wrapper  : $WRAPPER (backup: ${WRAPPER}.bak.${TS})"
 echo "📂 Routes   : $ROUTES (backup: ${ROUTES}.bak.${TS})"
 echo "📂 Guard    : $GUARD_BIN (data: $GUARD_DIR, captcha.sh: /usr/local/share/rexzzy-guard)"
 echo "════════════════════════════════════════════════════════════"
+
+
+# ============================================================
+# BAGIAN TAMBAHAN - Tab Tools, Broadcast, Peta Serangan, Tema baru
+# (dalam subshell supaya variabel & trap tidak bentrok)
+# ============================================================
+(
+# Rexzzy add-on: tab Tools (Tools | Anti DDoS | Protect Setting), Broadcast,
+# Peta Serangan Live, dan perbaikan tema. Jalankan SETELAH pr17.sh.
+set -Eeuo pipefail
+
+PTERO="${PTERO:-/var/www/pterodactyl}"
+TS="$(date +%Y%m%d_%H%M%S)"
+V="$PTERO/resources/views"
+LAYOUT="$V/layouts/admin.blade.php"
+WRAPPER="$V/templates/wrapper.blade.php"
+ROUTES="$PTERO/routes/admin.php"
+RX="$V/rexzzy"
+CTRL="$PTERO/app/Http/Controllers/Admin/RexzzyAddonController.php"
+TOOLS_V="$V/admin/rexzzy-tools.blade.php"
+GUARD_V="$V/admin/rexzzy-guard.blade.php"
+THEME_V="$V/admin/rexzzy-theme.blade.php"
+BC_FILE="$PTERO/storage/app/rexzzy-broadcast.json"
+
+[[ "$EUID" -eq 0 || -n "${RX_TEST:-}" ]] || { echo "Jalankan sebagai root."; exit 1; }
+for f in "$LAYOUT" "$WRAPPER" "$ROUTES" "$TOOLS_V" "$GUARD_V" "$THEME_V" "$RX/theme.blade.php"; do
+    [[ -f "$f" ]] || { echo "ERROR: $f tidak ada. Jalankan pr17.sh dulu."; exit 1; }
+done
+command -v python3 >/dev/null || { echo "ERROR: python3 belum ada."; exit 1; }
+command -v php >/dev/null || { echo "ERROR: php belum ada."; exit 1; }
+OWNER="$(stat -c '%U:%G' "$V")"
+
+# ---------- backup + rollback otomatis ----------
+BK="$PTERO/storage/rexzzy-addon-backup-$TS"
+EDITED=("$LAYOUT" "$WRAPPER" "$ROUTES" "$TOOLS_V" "$GUARD_V" "$THEME_V" "$RX/theme.blade.php")
+mkdir -p "$BK"
+for f in "${EDITED[@]}"; do cp -a "$f" "$BK/$(basename "$f")"; done
+rollback() {
+    echo "GAGAL. Mengembalikan file dari $BK ..."
+    for f in "${EDITED[@]}"; do cp -a "$BK/$(basename "$f")" "$f"; done
+}
+trap rollback ERR
+
+# ============================================================
+# 1. TAB DI ATAS (Tools | Anti DDoS | Protect Setting)
+# ============================================================
+cat > "$RX/tabs.blade.php" <<'EOF'
+@php
+    $rxNow = (string) Route::currentRouteName();
+    $rxOwner = (int) Auth::user()->id === 1;
+    $rxTabs = [['admin.tools', 'fa-cubes', 'Tools']];
+    if ($rxOwner) {
+        $rxTabs[] = ['admin.guard', 'fa-bolt', 'Anti DDoS'];
+        $rxTabs[] = ['admin.theme', 'fa-shield', 'Protect Setting'];
+    }
+@endphp
+<div style="display:flex;gap:8px;margin-bottom:16px;">
+    @foreach($rxTabs as $rxT)
+        @if(Route::has($rxT[0]))
+            <a href="{{ route($rxT[0]) }}"
+               class="btn {{ str_starts_with($rxNow, $rxT[0]) ? 'btn-primary' : 'btn-default' }}"
+               style="flex:1;padding:10px 4px;white-space:normal;">
+                <i class="fa {{ $rxT[1] }}"></i> {{ $rxT[2] }}
+            </a>
+        @endif
+    @endforeach
+</div>
+EOF
+
+# ============================================================
+# 2. BROADCAST PENGUMUMAN
+# ============================================================
+cat > "$RX/broadcast-form.blade.php" <<'EOF'
+@if((int) Auth::user()->id === 1 && Route::has('admin.addon.broadcast'))
+@php
+    $rxB = [];
+    $rxF = storage_path('app/rexzzy-broadcast.json');
+    if (is_file($rxF)) { $rxB = json_decode((string) file_get_contents($rxF), true) ?: []; }
+@endphp
+<div class="box box-primary">
+    <div class="box-header with-border"><h3 class="box-title"><i class="fa fa-bullhorn"></i> Broadcast Pengumuman</h3></div>
+    <form method="POST" action="{{ route('admin.addon.broadcast') }}">
+        {{ csrf_field() }}
+        <div class="box-body">
+            <input type="text" name="title" class="form-control" maxlength="80" placeholder="Judul" value="{{ $rxB['title'] ?? '' }}">
+            <textarea name="message" class="form-control" rows="3" maxlength="600" placeholder="Isi pengumuman" style="margin-top:8px;">{{ $rxB['message'] ?? '' }}</textarea>
+            <select name="type" class="form-control" style="margin-top:8px;">
+                @foreach(['info' => 'Info', 'warning' => 'Peringatan', 'danger' => 'Penting'] as $rxK => $rxL)
+                    <option value="{{ $rxK }}" {{ ($rxB['type'] ?? 'info') === $rxK ? 'selected' : '' }}>{{ $rxL }}</option>
+                @endforeach
+            </select>
+        </div>
+        <div class="box-footer">
+            <button type="submit" name="do" value="send" class="btn btn-primary"><i class="fa fa-paper-plane"></i> Kirim</button>
+            <button type="submit" name="do" value="delete" class="btn btn-danger"><i class="fa fa-trash"></i> Hapus</button>
+            <span class="text-muted">{{ !empty($rxB['message']) ? 'Sedang tayang' : 'Tidak ada pengumuman' }}</span>
+        </div>
+    </form>
+</div>
+@endif
+EOF
+
+cat > "$RX/broadcast.blade.php" <<'EOF'
+@php
+    $rxB = null;
+    try {
+        $rxF = storage_path('app/rexzzy-broadcast.json');
+        if (Auth::check() && is_file($rxF)) { $rxB = json_decode((string) file_get_contents($rxF), true); }
+    } catch (\Throwable $e) { $rxB = null; }
+@endphp
+@if(!empty($rxB['message']))
+<script>
+(function () {
+    var b = {!! json_encode($rxB, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) !!};
+    var key = 'rx-bc-' + b.id;
+    try { if (localStorage.getItem(key)) return; } catch (e) {}
+    function show() {
+        var color = {info: '#3b82f6', warning: '#f59e0b', danger: '#ef4444'}[b.type] || '#3b82f6';
+        function el(tag, css, text) {
+            var n = document.createElement(tag);
+            n.style.cssText = css;
+            if (text) n.textContent = text;
+            return n;
+        }
+        var box = el('div', 'position:fixed;left:12px;right:12px;bottom:16px;max-width:460px;margin:auto;z-index:99999;background:#151a26;color:#eef2ff;padding:16px;border-radius:14px;border:1px solid ' + color + ';box-shadow:0 10px 40px rgba(0,0,0,.5);font-size:14px;');
+        box.appendChild(el('div', 'font-weight:700;margin-bottom:6px;color:' + color, b.title || 'Pengumuman'));
+        box.appendChild(el('div', 'white-space:pre-wrap;word-break:break-word;max-height:40vh;overflow:auto;', b.message));
+        var ok = el('button', 'margin-top:12px;border:0;border-radius:8px;padding:8px 18px;color:#fff;cursor:pointer;background:' + color, 'Mengerti');
+        ok.type = 'button';
+        ok.onclick = function () { box.remove(); try { localStorage.setItem(key, '1'); } catch (e) {} };
+        box.appendChild(ok);
+        document.body.appendChild(box);
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', show); else show();
+})();
+</script>
+@endif
+EOF
+
+# ============================================================
+# 3. PETA SERANGAN LIVE
+# ============================================================
+cat > "$RX/map.blade.php" <<'EOF'
+@if(Route::has('admin.addon.map'))
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+    #rx-map{height:360px;background:#0b1020;z-index:1;}
+    #rx-map .leaflet-tile{filter:invert(1) hue-rotate(180deg) brightness(.9) contrast(.9);}
+    .rx-line{stroke-dasharray:8 10;animation:rxdash 1s linear infinite;}
+    @keyframes rxdash{to{stroke-dashoffset:-18;}}
+</style>
+<div class="box box-primary">
+    <div class="box-header with-border">
+        <h3 class="box-title"><i class="fa fa-globe"></i> Peta Serangan Live</h3>
+    </div>
+    <div class="box-body no-padding"><div id="rx-map"></div></div>
+    <div class="box-footer">
+        <span id="rx-map-info">Memuat data...</span><br>
+        <span class="text-muted small">Merah: diblokir. Oranye: mencurigakan. Hijau: koneksi biasa. Lokasi IP bersifat perkiraan (layanan geojs.io).</span>
+    </div>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    var info = document.getElementById('rx-map-info');
+    if (!window.L) { info.textContent = 'Library peta gagal dimuat.'; return; }
+    var map = L.map('rx-map', {worldCopyJump: true, scrollWheelZoom: false}).setView([5, 110], 2);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 8, attribution: '&copy; OpenStreetMap'}).addTo(map);
+    var layer = L.layerGroup().addTo(map);
+    var colors = {ban: '#ff3b5c', sus: '#ffa726', ok: '#2ee6a6'};
+    function tip(p) {
+        var d = document.createElement('div');
+        d.textContent = p.ip + ' | ' + p.country + ' | ' + p.detail;
+        return d;
+    }
+    function load() {
+        fetch('{{ route('admin.addon.map') }}', {credentials: 'same-origin', headers: {'Accept': 'application/json'}})
+            .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+            .then(function (d) {
+                layer.clearLayers();
+                if (!d.active) { info.textContent = 'Layanan Guard tidak aktif.'; return; }
+                d.points.forEach(function (p) {
+                    var c = colors[p.kind];
+                    L.circleMarker([p.lat, p.lon], {radius: p.kind === 'ok' ? 4 : 7, color: c, fillOpacity: .8}).bindPopup(tip(p)).addTo(layer);
+                    if (d.server && p.kind !== 'ok') {
+                        L.polyline([[p.lat, p.lon], [d.server.lat, d.server.lon]], {color: c, weight: 2, className: 'rx-line'}).addTo(layer);
+                    }
+                });
+                if (d.server) L.circleMarker([d.server.lat, d.server.lon], {radius: 9, color: '#38bdf8', fillOpacity: 1}).bindPopup('Server panel').addTo(layer);
+                info.textContent = d.attackers + ' IP penyerang/mencurigakan, ' + d.points.length + ' titik terpetakan.';
+            })
+            .catch(function () { info.textContent = 'Gagal mengambil data peta.'; });
+    }
+    load();
+    setInterval(function () { if (!document.hidden) load(); }, 10000);
+});
+</script>
+@endif
+EOF
+
+# ============================================================
+# 4. CONTROLLER + ROUTE
+# ============================================================
+cat > "$CTRL" <<'EOF'
+<?php
+
+namespace Pterodactyl\Http\Controllers\Admin;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use Pterodactyl\Http\Controllers\Controller;
+
+class RexzzyAddonController extends Controller
+{
+    private function owner(Request $request): void
+    {
+        abort_unless($request->user() && (int) $request->user()->id === 1, 403);
+    }
+
+    public function broadcast(Request $request)
+    {
+        $this->owner($request);
+        $file = storage_path('app/rexzzy-broadcast.json');
+        $message = trim((string) $request->input('message', ''));
+
+        if ($request->input('do') === 'delete') {
+            $data = [];
+            $note = 'Pengumuman dihapus.';
+        } elseif ($message === '') {
+            return redirect()->route('admin.tools')->with('rexzzy_error', 'Isi pengumuman masih kosong.');
+        } else {
+            $type = (string) $request->input('type', 'info');
+            $data = [
+                'id' => time(),
+                'title' => mb_substr(trim((string) $request->input('title', '')), 0, 80),
+                'message' => mb_substr($message, 0, 600),
+                'type' => in_array($type, ['info', 'warning', 'danger'], true) ? $type : 'info',
+            ];
+            $note = 'Pengumuman dikirim. User melihatnya saat membuka atau me-refresh panel.';
+        }
+
+        if (@file_put_contents($file, json_encode($data), LOCK_EX) === false) {
+            return redirect()->route('admin.tools')->with('rexzzy_error', 'Gagal menyimpan pengumuman.');
+        }
+
+        return redirect()->route('admin.tools')->with('rexzzy_ok', $note);
+    }
+
+    public function mapData(Request $request)
+    {
+        $this->owner($request);
+        $state = RexzzyGuardController::state();
+
+        if ($state === null) {
+            return response()->json(['active' => false]);
+        }
+
+        $list = [];
+        foreach (array_slice($state['bans'] ?? [], 0, 60) as $b) {
+            $list[$b['ip']] = ['kind' => 'ban', 'detail' => (string) $b['reason']];
+        }
+        foreach ($state['top'] ?? [] as $t) {
+            if (!isset($list[$t['ip']])) {
+                $list[$t['ip']] = [
+                    'kind' => (!empty($t['sus']) && empty($t['wl'])) ? 'sus' : 'ok',
+                    'detail' => $t['conns'] . ' TCP, ' . $t['syn'] . ' SYN, ' . $t['udp'] . ' UDP',
+                ];
+            }
+        }
+
+        $host = (string) parse_url((string) config('app.url'), PHP_URL_HOST);
+        $serverIp = $host !== '' ? gethostbyname($host) : '';
+        $geo = $this->locate(array_merge(array_keys($list), [$serverIp]));
+
+        $points = [];
+        $attackers = 0;
+        foreach ($list as $ip => $row) {
+            if ($row['kind'] !== 'ok') {
+                $attackers++;
+            }
+            if (isset($geo[$ip])) {
+                $points[] = array_merge(['ip' => $ip], $row, $geo[$ip]);
+            }
+        }
+
+        return response()->json([
+            'active' => true,
+            'points' => $points,
+            'attackers' => $attackers,
+            'server' => $geo[$serverIp] ?? null,
+        ]);
+    }
+
+    private function locate(array $ips): array
+    {
+        $out = [];
+        $need = [];
+
+        foreach (array_unique($ips) as $ip) {
+            if (!RexzzyGuardController::validPublicIp($ip)) {
+                continue;
+            }
+            $hit = Cache::get('rx_geo_' . $ip);
+            if (is_array($hit)) {
+                if ($hit) {
+                    $out[$ip] = $hit;
+                }
+            } else {
+                $need[] = $ip;
+            }
+        }
+
+        if (!$need) {
+            return $out;
+        }
+
+        try {
+            $json = Http::timeout(6)->get('https://get.geojs.io/v1/ip/geo.json', ['ip' => implode(',', $need)])->json();
+            $rows = isset($json['ip']) ? [$json] : (array) $json;
+
+            foreach ($rows as $r) {
+                if (!isset($r['ip'])) {
+                    continue;
+                }
+                $geo = [];
+                if (isset($r['latitude'], $r['longitude']) && is_numeric($r['latitude']) && is_numeric($r['longitude'])) {
+                    $geo = ['lat' => (float) $r['latitude'], 'lon' => (float) $r['longitude'], 'country' => (string) ($r['country'] ?? '?')];
+                    $out[$r['ip']] = $geo;
+                }
+                Cache::put('rx_geo_' . $r['ip'], $geo, 86400);
+            }
+        } catch (\Throwable $e) {
+            // layanan lokasi tidak terjangkau: coba lagi di refresh berikutnya
+        }
+
+        return $out;
+    }
+}
+EOF
+php -l "$CTRL" >/dev/null
+
+if ! grep -q REXZZY_ADDON_ROUTES "$ROUTES"; then
+    cat >> "$ROUTES" <<'EOF'
+
+/* REXZZY_ADDON_ROUTES */
+Route::post('/rexzzy/broadcast', [\Pterodactyl\Http\Controllers\Admin\RexzzyAddonController::class, 'broadcast'])->name('admin.addon.broadcast');
+Route::get('/rexzzy/map-data', [\Pterodactyl\Http\Controllers\Admin\RexzzyAddonController::class, 'mapData'])->name('admin.addon.map');
+EOF
+fi
+php -l "$ROUTES" >/dev/null
+
+# ============================================================
+# 5. TEMA BARU (tanpa filter, tanpa bulatan, tanpa vignette)
+# ============================================================
+cat > "$RX/theme.blade.php" <<'EOF'
+{{-- REXZZY_THEME_PARTIAL v2 --}}
+@php
+    $rxCtx = isset($rexzzyContext) ? $rexzzyContext : 'panel';
+    $rxTheme = 'normal';
+    try {
+        $rxFile = storage_path('app/rexzzy-theme.txt');
+        if (is_file($rxFile)) { $rxTheme = strtolower(trim((string) file_get_contents($rxFile))); }
+    } catch (\Throwable $e) {}
+    $rxAll = [
+        'blue' => ['bg'=>'#071226','nav'=>'#0a1c3d','card'=>'#0f2750','input'=>'#142f5e','border'=>'#21447d','text'=>'#e8f1ff','muted'=>'#93abd3','link'=>'#6cc4ff',
+            'primary'=>'linear-gradient(135deg,#0ea5e9,#2563eb)','success'=>'linear-gradient(135deg,#14b8a6,#0f766e)','danger'=>'linear-gradient(135deg,#fb7185,#e11d48)','warning'=>'linear-gradient(135deg,#fbbf24,#d97706)','glow'=>'rgba(37,99,235,.45)'],
+        'dark' => ['bg'=>'#0a0a0c','nav'=>'#111114','card'=>'#18181d','input'=>'#202027','border'=>'#2e2e38','text'=>'#ececf1','muted'=>'#9a9aa8','link'=>'#a5b4fc',
+            'primary'=>'linear-gradient(135deg,#6366f1,#4338ca)','success'=>'linear-gradient(135deg,#22c55e,#15803d)','danger'=>'linear-gradient(135deg,#ef4444,#b91c1c)','warning'=>'linear-gradient(135deg,#f59e0b,#b45309)','glow'=>'rgba(99,102,241,.35)'],
+        'noobe' => ['bg'=>'#0b0718','nav'=>'#120b26','card'=>'#1a1133','input'=>'#241845','border'=>'#4a2f80','text'=>'#f3edff','muted'=>'#b3a3d9','link'=>'#67e8f9',
+            'primary'=>'linear-gradient(135deg,#d946ef,#7c3aed 55%,#06b6d4)','success'=>'linear-gradient(135deg,#34f5c5,#0891b2)','danger'=>'linear-gradient(135deg,#ff4d8d,#c026d3)','warning'=>'linear-gradient(135deg,#ffd166,#ff6b6b)','glow'=>'rgba(192,70,239,.55)'],
+    ];
+    $c = $rxAll[$rxTheme] ?? null;
+@endphp
+@if($c)
+<style id="rexzzy-theme-css">
+:root{
+    @foreach($c as $k => $val)
+    --rx-{{ $k }}:{!! $val !!};
+    @endforeach
+    --rx-box:{{ $c['card'] }};
+}
+html{color-scheme:dark;}
+::selection{background:#6d5ae6;color:#fff;}
+::-webkit-scrollbar{width:9px;height:9px;}
+::-webkit-scrollbar-track{background:var(--rx-bg);}
+::-webkit-scrollbar-thumb{background:var(--rx-border);border-radius:9px;}
+@if($rxCtx === 'panel')
+body{background:var(--rx-bg)!important;color:var(--rx-text);}
+[data-rx-m]{transition:none!important;}
+[data-rx="nav"]{background-color:var(--rx-nav)!important;}
+[data-rx="bg"]{background-color:var(--rx-bg)!important;}
+[data-rx="card"]{background-color:var(--rx-card)!important;border-color:var(--rx-border)!important;}
+[data-rx="input"],input:not([type=checkbox]):not([type=radio]),select,textarea{background-color:var(--rx-input)!important;border-color:var(--rx-border)!important;color:var(--rx-text)!important;}
+.xterm input,.xterm textarea{background:transparent!important;}
+[data-rx="primary"],[data-rx="success"],[data-rx="danger"],[data-rx="ghost"]{border-radius:10px!important;color:#fff!important;}
+[data-rx="primary"]{background:var(--rx-primary)!important;border-color:transparent!important;box-shadow:0 4px 16px var(--rx-glow);}
+[data-rx="success"]{background:var(--rx-success)!important;border-color:transparent!important;}
+[data-rx="danger"]{background:var(--rx-danger)!important;border-color:transparent!important;}
+[data-rx="ghost"]{background:var(--rx-input)!important;border-color:var(--rx-border)!important;}
+button[data-rx]:hover,a[data-rx]:hover{filter:brightness(1.15);}
+@else
+body.skin-blue .wrapper,body.skin-blue .content-wrapper,body.skin-blue .right-side{background:var(--rx-bg)!important;color:var(--rx-text);}
+body.skin-blue .main-header .logo,body.skin-blue .main-header .navbar,body.skin-blue .main-sidebar,body.skin-blue .left-side{background:var(--rx-nav)!important;}
+body.skin-blue .main-header{border-bottom:2px solid var(--rx-border);}
+body.skin-blue .main-footer{background:var(--rx-nav)!important;color:var(--rx-muted);border-color:var(--rx-border);}
+body.skin-blue .sidebar-menu>li.header{background:transparent!important;color:var(--rx-muted)!important;}
+body.skin-blue .sidebar-menu>li>a{color:var(--rx-muted)!important;border-left:3px solid transparent;}
+body.skin-blue .sidebar-menu>li.active>a,body.skin-blue .sidebar-menu>li:hover>a{background:var(--rx-input)!important;color:#fff!important;border-left-color:var(--rx-link);}
+.content-header>h1,.box-title,.modal-title{color:var(--rx-text);}
+.content-header>h1>small,.content-wrapper .text-muted,.content-wrapper .help-block,.content-header>.breadcrumb a{color:var(--rx-muted)!important;}
+.content-header>.breadcrumb{background:transparent;}
+.content-wrapper a:not(.btn):not(.label){color:var(--rx-link);}
+body.skin-blue .box,.nav-tabs-custom,.nav-tabs-custom>.tab-content,.info-box,.well,.modal-content,.dropdown-menu,.sweet-alert,.select2-dropdown,.pagination>li>a,.pagination>li>span{background:var(--rx-card)!important;color:var(--rx-text);border-color:var(--rx-border);}
+body.skin-blue .box{border:1px solid var(--rx-border);border-radius:14px;box-shadow:0 8px 24px rgba(0,0,0,.35);}
+body.skin-blue .box.box-primary{border-top:2px solid var(--rx-link);}
+.box-header,.box-footer,.modal-header,.modal-footer,.nav-tabs-custom>.nav-tabs{background:transparent!important;border-color:var(--rx-border)!important;color:var(--rx-text);}
+.nav-tabs-custom>.nav-tabs>li>a{color:var(--rx-muted);}
+.nav-tabs-custom>.nav-tabs>li.active>a{background:var(--rx-input);color:#fff;border-color:var(--rx-border);}
+.table>thead>tr>th,.table>tbody>tr>th,.table>thead>tr>td,.table>tbody>tr>td,.content-wrapper hr{border-color:var(--rx-border)!important;}
+.table-hover>tbody>tr:hover,.table-striped>tbody>tr:nth-of-type(odd),.dropdown-menu>li>a:hover{background:var(--rx-input);}
+.dropdown-menu>li>a,.sweet-alert h2,.sweet-alert p{color:var(--rx-text);}
+.form-control,.input-group-addon,.select2-selection,code{background:var(--rx-input)!important;color:var(--rx-text)!important;border-color:var(--rx-border)!important;}
+.select2-selection__rendered,.select2-selection__choice{color:var(--rx-text)!important;background:transparent!important;}
+.form-control:focus{box-shadow:0 0 0 3px var(--rx-glow);}
+.btn{border-radius:10px;border:0;color:#fff;transition:filter .2s,transform .2s;}
+.btn:hover,.btn:focus{color:#fff;filter:brightness(1.15);}
+.btn-default,.btn-box-tool{background:var(--rx-input)!important;border:1px solid var(--rx-border);color:var(--rx-text)!important;}
+.btn-primary,.btn-info,.label-primary,.bg-blue,.pagination>.active>a,.pagination>.active>span{background:var(--rx-primary)!important;color:#fff!important;}
+.btn-primary{box-shadow:0 4px 14px var(--rx-glow);}
+.btn-success,.label-success,.bg-green,.progress-bar-success{background:var(--rx-success)!important;}
+.btn-danger,.label-danger,.bg-red,.progress-bar-danger{background:var(--rx-danger)!important;}
+.btn-warning,.label-warning,.bg-yellow,.progress-bar-warning{background:var(--rx-warning)!important;}
+.progress{background:var(--rx-input);}
+@endif
+@if($rxTheme === 'noobe')
+@keyframes rxflow{0%{background-position:0% 50%;}50%{background-position:100% 50%;}100%{background-position:0% 50%;}}
+[data-rx="primary"],.btn-primary{background-size:220% 220%!important;animation:rxflow 5s ease infinite;text-shadow:0 1px 3px rgba(0,0,0,.4);}
+[data-rx="primary"]:hover,.btn:hover{transform:translateY(-2px);box-shadow:0 0 22px var(--rx-glow)!important;}
+[data-rx="card"],body.skin-blue .box,.info-box{box-shadow:0 0 0 1px rgba(168,85,247,.35),0 8px 28px rgba(124,58,237,.28)!important;border-radius:14px!important;}
+body::before{content:"";position:fixed;top:0;left:0;right:0;height:3px;z-index:99999;background:linear-gradient(90deg,#d946ef,#06b6d4,#d946ef);background-size:200% 100%;animation:rxflow 4s linear infinite;pointer-events:none;}
+@media (prefers-reduced-motion:reduce){[data-rx="primary"],.btn-primary,body::before{animation:none;}}
+@endif
+</style>
+@if($rxCtx === 'panel')
+{{-- Panel React memakai nama class acak, jadi elemen dikenali dari warna aslinya --}}
+<script>
+(function () {
+    function kind(el) {
+        var m = getComputedStyle(el).backgroundColor.match(/[\d.]+/g);
+        if (!m || (m.length > 3 && +m[3] < .3)) return null;
+        var r = m[0] / 255, g = m[1] / 255, b = m[2] / 255;
+        var max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min, l = (max + min) / 2;
+        var s = d ? d / (1 - Math.abs(2 * l - 1)) : 0, h = 0;
+        if (d) h = max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+        h *= 60;
+        var btn = el.tagName === 'BUTTON' || el.tagName === 'A';
+        var neutral = h >= 190 && h <= 230 && s < .35;
+        if (btn && s > .45 && l > .2 && l < .75) {
+            if (h >= 190 && h <= 240) return 'primary';
+            if (h >= 90 && h <= 180) return 'success';
+            if (h < 20 || h > 340) return 'danger';
+        }
+        if (!neutral || l > .46) return null;
+        if (btn && el.tagName === 'BUTTON') return 'ghost';
+        return l < .2 ? 'nav' : l < .27 ? 'bg' : l < .34 ? 'card' : 'input';
+    }
+    function paint(el) {
+        if (el.nodeType !== 1 || el === document.body || el.closest('svg,.xterm,#rexzzy-theme-css')) return;
+        el.setAttribute('data-rx-m', '');
+        el.removeAttribute('data-rx');
+        var k = kind(el);
+        if (k) el.setAttribute('data-rx', k);
+        getComputedStyle(el).backgroundColor;
+        el.removeAttribute('data-rx-m');
+    }
+    function tree(n) {
+        if (n.nodeType !== 1) return;
+        paint(n);
+        n.querySelectorAll('*').forEach(paint);
+    }
+    document.addEventListener('DOMContentLoaded', function () {
+        tree(document.body);
+        new MutationObserver(function (list) {
+            list.forEach(function (m) {
+                if (m.type === 'childList') m.addedNodes.forEach(tree); else paint(m.target);
+            });
+        }).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'disabled']});
+    });
+})();
+</script>
+@endif
+@endif
+EOF
+
+# ============================================================
+# 6. PASANG KE HALAMAN
+# ============================================================
+python3 - "$LAYOUT" "$WRAPPER" "$TOOLS_V" "$GUARD_V" "$THEME_V" <<'PY'
+import re, sys
+from pathlib import Path
+
+layout, wrapper, tools, guard, theme = [Path(p) for p in sys.argv[1:6]]
+
+# sidebar: buang menu Anti DDoS & Protect Setting, Tools aktif di ketiga halaman
+s = layout.read_text(encoding="utf-8")
+for name in ("Protect Setting", "Anti DDoS"):
+    s = re.sub(r"\{\{-- " + name + r" - HANYA.*?@endif\s*\n", "", s, count=1, flags=re.S)
+s = s.replace("! str_starts_with(Route::currentRouteName(), 'admin.tools')",
+              "! preg_match('/^admin\\.(tools|guard|theme)/', (string) Route::currentRouteName())")
+if "route('admin.theme')" in s or "route('admin.guard')" in s:
+    sys.exit("ERROR: menu lama di sidebar tidak bisa dihapus (layout berbeda).")
+if "rexzzy.broadcast" not in s:
+    if "</body>" not in s:
+        sys.exit("ERROR: </body> tidak ada di layout.")
+    s = s.replace("</body>", "@include('rexzzy.broadcast')\n</body>")
+layout.write_text(s, encoding="utf-8")
+
+w = wrapper.read_text(encoding="utf-8")
+if "rexzzy.broadcast" not in w:
+    if "</head>" not in w:
+        sys.exit("ERROR: </head> tidak ada di wrapper.")
+    w = w.replace("</head>", "    @include('rexzzy.broadcast')\n    </head>", 1)
+    wrapper.write_text(w, encoding="utf-8")
+
+def after_content(path, include):
+    t = path.read_text(encoding="utf-8")
+    if include in t:
+        return
+    if "@section('content')\n" not in t:
+        sys.exit("ERROR: section content tidak ada di " + path.name)
+    t = t.replace("@section('content')\n", "@section('content')\n" + include + "\n", 1)
+    path.write_text(t, encoding="utf-8")
+
+# urutan: yang disisipkan terakhir tampil paling atas
+after_content(tools, "@include('rexzzy.broadcast-form')")
+after_content(tools, "@include('rexzzy.tabs')")
+after_content(guard, "@include('rexzzy.map')")
+after_content(guard, "@include('rexzzy.tabs')")
+after_content(theme, "@include('rexzzy.tabs')")
+
+# preview kartu NOOBE di Protect Setting
+t = theme.read_text(encoding="utf-8")
+t = t.replace("linear-gradient(90deg,#a78bfa,#7c3aed)", "linear-gradient(90deg,#d946ef,#7c3aed,#06b6d4)")
+t = t.replace("Dark glass ungu dengan efek blur, gaya Noobee.", "Neon ungu, pink, dan cyan dengan tombol menyala.")
+theme.write_text(t, encoding="utf-8")
+PY
+
+[[ -f "$BC_FILE" ]] || printf '{}' > "$BC_FILE"
+chown "$OWNER" "$RX"/*.blade.php "$CTRL" "$BC_FILE"
+chmod 644 "$RX"/*.blade.php "$CTRL"
+chmod 664 "$BC_FILE"
+
+cd "$PTERO"
+php artisan view:clear
+php artisan route:clear
+trap - ERR
+
+echo "✅ Selesai. Backup: $BK"
+echo "Buka /admin/tools lalu pilih tab: Tools | Anti DDoS | Protect Setting"
+)
