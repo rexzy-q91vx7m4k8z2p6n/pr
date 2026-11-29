@@ -79,7 +79,7 @@ OWNER="$(stat -c '%U:%G' "$PTERO/resources/views" 2>/dev/null || echo 'www-data:
 # ============================================================
 # BAGIAN 1 - FILE THEME (dibuat lebih dulu agar layout tidak error)
 # ============================================================
-echo "🎨 Memasang Protect Setting (tema BLUE, DARK, NOOBE, NORMAL + White Admin + Tools + Anti DDoS)..."
+echo "🎨 Memasang Protect Setting (tema KHUSUS, DARK, NOOBE, NORMAL + White Admin + Tools + Anti DDoS)..."
 
 mkdir -p "$PARTIAL_DIR"
 
@@ -93,7 +93,7 @@ cat > "$PARTIAL" <<'RXPARTIAL'
         $rxFile = storage_path('app/rexzzy-theme.txt');
         if (is_file($rxFile) && is_readable($rxFile)) {
             $rxRaw = strtolower(trim((string) file_get_contents($rxFile)));
-            if (in_array($rxRaw, ['blue', 'dark', 'noobe', 'normal'], true)) {
+            if (in_array($rxRaw, ['khusus', 'dark', 'noobe', 'normal'], true)) {
                 $rxTheme = $rxRaw;
             }
         }
@@ -112,7 +112,7 @@ cat > "$PARTIAL" <<'RXPARTIAL'
 ::-webkit-scrollbar-thumb:hover{background:rgba(148,163,184,.65);background-clip:padding-box;}
 html::before,html::after{content:"";position:fixed;top:0;right:0;bottom:0;left:0;pointer-events:none;z-index:2147483000;}
 
-@if($rxTheme === 'blue')
+@if($rxTheme === 'khusus')
 html{filter:hue-rotate(-8deg) saturate(2.2) contrast(1.06) brightness(.96);}
 html img{filter:saturate(.45) hue-rotate(8deg);}
 html::before{mix-blend-mode:screen;background:radial-gradient(900px 520px at 100% 0%,rgba(56,189,248,.12),transparent 62%),radial-gradient(800px 600px at 0% 100%,rgba(37,99,235,.14),transparent 60%);}
@@ -128,7 +128,7 @@ html::after{background:radial-gradient(ellipse at center,transparent 55%,rgba(0,
 @endif
 @else
 {{-- ===== PANEL ADMIN (AdminLTE) ===== --}}
-@if($rxTheme === 'blue')
+@if($rxTheme === 'khusus')
 :root{
     --rx-head-grad:linear-gradient(90deg,#0a3a8a 0%,#1565d8 60%,#2b8cff 100%);--rx-logo:#082f73;
     --rx-side-bg:linear-gradient(180deg,#0a2150 0%,#071636 100%);--rx-side-text:#b8c8e6;--rx-side-muted:#7f93b8;
@@ -304,7 +304,7 @@ use Pterodactyl\Http\Controllers\Controller;
 
 class RexzzyThemeController extends Controller
 {
-    private const THEMES = ['blue', 'dark', 'noobe', 'normal'];
+    private const THEMES = ['khusus', 'dark', 'noobe', 'normal'];
 
     private static function themeFile(): string
     {
@@ -540,10 +540,10 @@ cat > "$THEME_VIEW" <<'RXVIEW'
 @section('content')
 @php
     $rxThemes = [
-        'blue' => [
-            'label' => 'BLUE', 'desc' => 'Biru royal bergradasi dengan sidebar navy yang tegas.',
-            'head' => 'linear-gradient(90deg,#0a3a8a,#1565d8,#2b8cff)', 'side' => '#0a2150', 'bg' => '#edf2fa', 'box' => '#ffffff',
-            'accent' => 'linear-gradient(90deg,#2b8cff,#1558b8)',
+        'khusus' => [
+            'label' => 'KHUSUS', 'desc' => 'Gelap polos, latar titik-titik, tombol kuning kalem.',
+            'head' => '#191d23', 'side' => '#191d23', 'bg' => '#14171c', 'box' => '#1d222a',
+            'accent' => '#e9c25a',
         ],
         'dark' => [
             'label' => 'DARK', 'desc' => 'Gelap pekat dengan aksen biru-indigo, nyaman di mata.',
@@ -3700,7 +3700,8 @@ fi
 
 # tema lama (red/neo) otomatis jadi normal
 case "$(tr -d '[:space:]' < "$THEME_FILE" | tr 'A-Z' 'a-z')" in
-    blue|dark|noobe|normal) ;;
+    blue) printf 'khusus' > "$THEME_FILE" ;;
+    khusus|dark|noobe|normal) ;;
     *) printf 'normal' > "$THEME_FILE" ;;
 esac
 
@@ -3899,7 +3900,7 @@ cat > "$REMOTE_PATH" <<'EOF'
         </style>
     @show
 
-    {{-- Theme global (BLUE / DARK / NORMAL) --}}
+    {{-- Theme global (KHUSUS / DARK / NORMAL) --}}
     @include('rexzzy.theme', ['rexzzyContext' => 'admin'])
 </head>
 
@@ -4315,7 +4316,7 @@ echo "   ❌ Nodes"
 echo "   ❌ Mounts"
 echo "   ❌ Nests"
 echo ""
-echo "🎨 TEMA: BLUE, DARK, NOOBE, NORMAL"
+echo "🎨 TEMA: KHUSUS, DARK, NOOBE, NORMAL"
 echo "   Atur di: /admin/theme (menu Protect Setting, khusus admin ID 1)"
 echo "   Berlaku untuk: login, panel pengguna, dan admin"
 echo ""
@@ -4712,8 +4713,6 @@ cat > "$RX/theme.blade.php" <<'EOF'
         if (is_file($rxFile)) { $rxTheme = strtolower(trim((string) file_get_contents($rxFile))); }
     } catch (\Throwable $e) {}
     $rxAll = [
-        'blue' => ['bg'=>'#071226','nav'=>'#0a1c3d','card'=>'#0f2750','input'=>'#142f5e','border'=>'#21447d','text'=>'#e8f1ff','muted'=>'#93abd3','link'=>'#6cc4ff',
-            'primary'=>'linear-gradient(135deg,#0ea5e9,#2563eb)','success'=>'linear-gradient(135deg,#14b8a6,#0f766e)','danger'=>'linear-gradient(135deg,#fb7185,#e11d48)','warning'=>'linear-gradient(135deg,#fbbf24,#d97706)','glow'=>'rgba(37,99,235,.45)'],
         'dark' => ['bg'=>'#0a0a0c','nav'=>'#111114','card'=>'#18181d','input'=>'#202027','border'=>'#2e2e38','text'=>'#ececf1','muted'=>'#9a9aa8','link'=>'#a5b4fc',
             'primary'=>'linear-gradient(135deg,#6366f1,#4338ca)','success'=>'linear-gradient(135deg,#22c55e,#15803d)','danger'=>'linear-gradient(135deg,#ef4444,#b91c1c)','warning'=>'linear-gradient(135deg,#f59e0b,#b45309)','glow'=>'rgba(99,102,241,.35)'],
         'noobe' => ['bg'=>'#0b0718','nav'=>'#120b26','card'=>'#1a1133','input'=>'#241845','border'=>'#4a2f80','text'=>'#f3edff','muted'=>'#b3a3d9','link'=>'#67e8f9',
@@ -4840,11 +4839,125 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:3px;z-index:9
 </script>
 @endif
 @endif
+@if($rxTheme === 'khusus')
+@verbatim
+<style id="bd-css">
+:root{--bg:#0d1520;--dot:#25364d;--nav:#111c2b;--card:#162336;--input:#0f1a29;--line:#7fa9d4;--text:#e8f2ff;--muted:#93a9c4;--yellow:#ffd95a;--blue:#8cc8f5;--pink:#ffa9c2;--mint:#94e8c0;--ink:#0a1420;--shadow:4px 4px 0 #000;}
+html{color-scheme:dark;}
+body{background-color:var(--bg)!important;background-image:radial-gradient(var(--dot) 1.5px,transparent 1.5px)!important;background-size:22px 22px!important;color:var(--text);}
+::selection{background:var(--yellow);color:var(--ink);}
+::-webkit-scrollbar{width:10px;height:10px;}
+::-webkit-scrollbar-track{background:var(--bg);}
+::-webkit-scrollbar-thumb{background:var(--line);border-color:var(--bg);}
+input:not([type=checkbox]):not([type=radio]):not(.xterm input),select,textarea:not(.xterm-helper-textarea),.form-control,.input-group-addon,.select2-selection{background:var(--input)!important;color:var(--text)!important;border-color:var(--line)!important;}
+input:focus,select:focus,textarea:not(.xterm-helper-textarea):focus,.form-control:focus{border-color:var(--yellow)!important;}
+.btn,[data-bd=yellow],[data-bd=mint],[data-bd=pink],[data-bd=ghost]{border-color:#000!important;}
+.btn-primary,.label-primary,.bg-blue,[data-bd=yellow],.pagination>.active>a,.pagination>.active>span{background:var(--yellow)!important;color:var(--ink)!important;}
+.btn-success,.label-success,.bg-green,.progress-bar-success,[data-bd=mint]{background:var(--mint)!important;color:var(--ink)!important;}
+.btn-danger,.label-danger,.bg-red,.progress-bar-danger,[data-bd=pink]{background:var(--pink)!important;color:var(--ink)!important;}
+.btn-info,.label-info,.bg-aqua{background:var(--blue)!important;color:var(--ink)!important;}
+.btn-warning,.label-warning,.bg-yellow,.progress-bar-warning{background:#ffbd73!important;color:var(--ink)!important;}
+.btn-default,.btn-box-tool,[data-bd=ghost]{background:#2b415f!important;color:var(--text)!important;border-color:var(--line)!important;}
+[data-bd=yellow] *,[data-bd=mint] *,[data-bd=pink] *{color:var(--ink)!important;}
+[data-bd=nav]{background-color:var(--nav)!important;}
+[data-bd=bg]{background-color:transparent!important;}
+[data-bd=card],[data-bd=light]{background-color:var(--card)!important;border-color:var(--line)!important;}
+[data-bd=light],[data-bd=light] label,[data-bd=light] p,[data-bd=light] h2,[data-bd=light] span{color:var(--text)!important;}
+[data-bd=inner]{background-color:var(--input)!important;}
+[data-bd-m]{transition:none!important;}
+body.skin-blue .wrapper,body.skin-blue .content-wrapper,body.skin-blue .right-side{background:transparent!important;color:var(--text);}
+body.skin-blue .main-header .logo,body.skin-blue .main-header .navbar,body.skin-blue .main-sidebar,body.skin-blue .left-side,body.skin-blue .main-footer{background:var(--nav)!important;color:var(--text);}
+body.skin-blue .main-header{border-bottom-color:var(--line);}
+body.skin-blue .main-header .logo{color:var(--yellow)!important;}
+body.skin-blue .main-sidebar{border-right-color:var(--line);}
+body.skin-blue .main-footer{border-top-color:var(--line);}
+body.skin-blue .sidebar-menu>li.header{background:transparent!important;color:var(--blue)!important;}
+body.skin-blue .sidebar-menu>li>a{color:var(--muted)!important;border-color:transparent;}
+body.skin-blue .sidebar-menu>li.active>a,body.skin-blue .sidebar-menu>li:hover>a{background:var(--yellow)!important;color:var(--ink)!important;border-color:#000;}
+body.skin-blue .sidebar-menu>li.active>a *,body.skin-blue .sidebar-menu>li:hover>a *{color:var(--ink)!important;}
+body.skin-blue .box,.nav-tabs-custom,.info-box,.small-box,.well,.modal-content,.dropdown-menu,.sweet-alert,.select2-dropdown{background:var(--card)!important;color:var(--text);border-color:var(--line)!important;}
+.box-header,.box-body,.box-footer,.modal-header,.modal-footer,.nav-tabs-custom>.tab-content,.nav-tabs-custom>.nav-tabs{background:transparent!important;border-color:var(--dot)!important;color:var(--text);}
+.nav-tabs-custom>.nav-tabs>li>a{color:var(--muted)!important;}
+.nav-tabs-custom>.nav-tabs>li.active>a{background:var(--blue)!important;color:var(--ink)!important;}
+.content-header>h1,.box-title,.modal-title,.sweet-alert h2,.sweet-alert p,.dropdown-menu>li>a{color:var(--text)!important;}
+.content-header>h1>small,.text-muted,.help-block,.breadcrumb a{color:var(--muted)!important;}
+.breadcrumb{background:transparent!important;}
+.content-wrapper a:not(.btn):not(.label){color:var(--blue);}
+.table>thead>tr>th,.table>tbody>tr>th,.table>tbody>tr>td{border-color:var(--dot)!important;}
+.table-hover>tbody>tr:hover,.table-striped>tbody>tr:nth-of-type(odd),.dropdown-menu>li>a:hover{background:var(--input)!important;}
+.pagination>li>a,.pagination>li>span,code,.progress{background:var(--input)!important;border-color:var(--line)!important;color:var(--text);}
+:root{--bg:#14171c;--dot:#2a2f38;--nav:#191d23;--card:#1d222a;--input:#15191f;--line:#3a424f;--text:#e6e4df;--muted:#979da7;--yellow:#e9c25a;--blue:#86acd1;--pink:#d9868f;--mint:#85bd9c;--ink:#17181a;}
+[data-bd=card],[data-bd=light],body.skin-blue .box,.nav-tabs-custom,.info-box,.small-box,.modal-content,.dropdown-menu,.sweet-alert{box-shadow:0 0 0 1px var(--line),4px 4px 0 1px #0a0b0e!important;}
+input:not([type=checkbox]):not([type=radio]):not(.xterm input),select,textarea:not(.xterm-helper-textarea),.form-control{box-shadow:inset 0 0 0 1px var(--line)!important;}
+input:focus,select:focus,textarea:not(.xterm-helper-textarea):focus,.form-control:focus{box-shadow:inset 0 0 0 1px var(--yellow)!important;}
+.btn,[data-bd=yellow],[data-bd=mint],[data-bd=pink],[data-bd=ghost]{box-shadow:2px 2px 0 #0a0b0e!important;}
+.btn:hover,button[data-bd]:hover,a[data-bd]:hover{filter:brightness(1.07);}
+.btn:active,button[data-bd]:active,a[data-bd]:active{box-shadow:none!important;}
+button:disabled,.btn.disabled{filter:grayscale(.6) brightness(.7);}
+.btn-default,[data-bd=ghost]{background:#2c333e!important;}
+[data-bd=nav],body.skin-blue .main-header{box-shadow:0 1px 0 var(--line);}
+</style>
+<script>
+/* Panel React memakai class acak, jadi elemen dikenali dari warna aslinya */
+(function () {
+    function kind(el) {
+        var m = getComputedStyle(el).backgroundColor.match(/[\d.]+/g);
+        if (!m || (m.length > 3 && +m[3] < .3)) return null;
+        var r = m[0] / 255, g = m[1] / 255, b = m[2] / 255;
+        var max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min, l = (max + min) / 2;
+        var s = d ? d / (1 - Math.abs(2 * l - 1)) : 0, h = 0;
+        if (d) h = max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+        h *= 60;
+        var tag = el.tagName, btn = tag === 'BUTTON' || tag === 'A';
+        if (btn && s > .45 && l > .2 && l < .75) {
+            if (h >= 190 && h <= 250) return 'yellow';
+            if (h >= 90 && h <= 180) return 'mint';
+            if (h < 20 || h > 340) return 'pink';
+        }
+        var big = el.offsetWidth > 200 && el.offsetHeight > 48;
+        if (l > .93) return big && !btn ? 'light' : null;
+        if (h < 190 || h > 230 || s >= .4 || l > .46) return null;
+        if (tag === 'BUTTON') return 'ghost';
+        if (l < .2) return 'nav';
+        if (l < .27) return 'bg';
+        /* bingkai hanya untuk kotak luar, bukan kotak di dalam kotak */
+        return big && !el.parentElement.closest('[data-bd=card],[data-bd=light]') ? 'card' : 'inner';
+    }
+    function paint(el) {
+        if (el.nodeType !== 1 || el === document.body || /^(INPUT|SELECT|TEXTAREA|STYLE|SCRIPT)$/.test(el.tagName) || el.closest('svg,.xterm')) return;
+        el.setAttribute('data-bd-m', '');
+        el.removeAttribute('data-bd');
+        var k = kind(el);
+        if (k) el.setAttribute('data-bd', k);
+        getComputedStyle(el).backgroundColor;
+        el.removeAttribute('data-bd-m');
+    }
+    function tree(n) {
+        if (n.nodeType !== 1) return;
+        paint(n);
+        n.querySelectorAll('*').forEach(paint);
+    }
+    document.addEventListener('DOMContentLoaded', function () {
+        if (document.body.classList.contains('skin-blue')) return; /* admin cukup CSS */
+        tree(document.body);
+        new MutationObserver(function (list) {
+            list.forEach(function (m) {
+                if (m.type === 'childList') m.addedNodes.forEach(tree); else paint(m.target);
+            });
+        }).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'disabled']});
+    });
+})();
+</script>
+@endverbatim
+@endif
 EOF
 
 # ============================================================
 # 6. PASANG KE HALAMAN
 # ============================================================
+sed -i "/@include('brutaldark')/d" "$LAYOUT" "$WRAPPER"
+rm -f "$V/brutaldark.blade.php"
+
 python3 - "$LAYOUT" "$WRAPPER" "$TOOLS_V" "$GUARD_V" "$THEME_V" <<'PY'
 import re, sys
 from pathlib import Path
