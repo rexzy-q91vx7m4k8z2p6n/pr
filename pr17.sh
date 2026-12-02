@@ -38,6 +38,7 @@ GUARD_ROUTE_MARKER="REXZZY_GUARD_ROUTES"
 GUARD_DIR="/var/lib/rexzzy-guard"
 GUARD_BIN="/usr/local/bin/rexzzy-guard"
 GUARD_UNIT="/etc/systemd/system/rexzzy-guard.service"
+CAPTCHA_DIR="/usr/local/share/rexzzy-guard"
 
 if [[ "$EUID" -ne 0 ]]; then
     echo "Jalankan sebagai root."
@@ -846,10 +847,16 @@ class RexzzyToolsController extends Controller
         try {
             $st = RexzzyGuardController::state();
             if ($st !== null) {
-                $m = isset($st['mode']) && is_array($st['mode']) ? $st['mode'] : [];
+                $mods = isset($st['modules']) && is_array($st['modules']) ? $st['modules'] : [];
+                $on = [];
+                foreach (['layer7' => 'L7', 'layer4' => 'L4', 'antiproxy' => 'Proxy', 'antikill' => 'SSH'] as $k => $name) {
+                    if (!empty($mods[$k]['installed'])) {
+                        $on[] = $name;
+                    }
+                }
                 $out['guard'] = true;
                 $out['bans'] = isset($st['bans']) && is_array($st['bans']) ? count($st['bans']) : 0;
-                $out['mode'] = !empty($m['v2']) ? 'V2' : (!empty($m['v1']) ? 'V1' : 'OFF');
+                $out['mode'] = $on ? implode(' + ', $on) : 'OFF';
             }
         } catch (\Throwable $e) {
             // abaikan
@@ -1969,13 +1976,17 @@ cat > "$TOOLS_VIEW" <<'RXTOOLSVIEW'
                         </div>
                     @else
                         @php
-                            $m = isset($st['mode']) && is_array($st['mode']) ? $st['mode'] : [];
+                            $mods = isset($st['modules']) && is_array($st['modules']) ? $st['modules'] : [];
+                            $on = [];
+                            foreach (['layer7' => 'L7', 'layer4' => 'L4'] as $mk => $mn) {
+                                if (!empty($mods[$mk]['installed'])) { $on[] = $mn; }
+                            }
                             $tot = isset($st['total']) && is_array($st['total']) ? $st['total'] : [];
                             $topList = isset($st['top']) && is_array($st['top']) ? $st['top'] : [];
                             $banList = isset($st['bans']) && is_array($st['bans']) ? $st['bans'] : [];
                         @endphp
                         <div class="box-body" style="padding-bottom:0;">
-                            <div class="rx-stat"><b>{{ !empty($m['v2']) ? 'V2' : (!empty($m['v1']) ? 'V1' : 'OFF') }}</b><span>Anti DDoS</span></div>
+                            <div class="rx-stat"><b>{{ $on ? implode(' + ', $on) : 'OFF' }}</b><span>Anti DDoS</span></div>
                             <div class="rx-stat"><b>{{ isset($tot['tcp']) ? $tot['tcp'] : 0 }}</b><span>Koneksi TCP</span></div>
                             <div class="rx-stat"><b>{{ isset($tot['syn']) ? $tot['syn'] : 0 }}</b><span>Half-open (SYN)</span></div>
                             <div class="rx-stat"><b>{{ isset($tot['udp']) ? $tot['udp'] : 0 }}</b><span>Flow UDP</span></div>
@@ -2053,7 +2064,7 @@ cat > "$TOOLS_VIEW" <<'RXTOOLSVIEW'
                             @endif
                         </div>
                         <div class="box-footer">
-                            <span class="text-muted small">Data dari layanan Guard (diperbarui tiap ±5 detik). Blokir otomatis hanya aktif di ANTI DDOS V2. Atur di menu Anti DDoS.</span>
+                            <span class="text-muted small">Data dari layanan Guard (diperbarui tiap ±2 detik). Atur proteksi di menu Anti DDoS.</span>
                         </div>
                     @endif
 
@@ -2237,16 +2248,18 @@ namespace Pterodactyl\Http\Controllers\Admin;
 
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
 use Pterodactyl\Http\Controllers\Controller;
 
 class RexzzyGuardController extends Controller
 {
     public const DIR = '/var/lib/rexzzy-guard';
 
-    private const FLAGS = ['v1', 'v2', 'antikill', 'proxy', 'captcha'];
+    private const FLAGS = ['proxy', 'captcha', 'layer7', 'layer4', 'antiproxy', 'antikill'];
 
     // ------------------------------------------------------------------
-    // Helper statis (dipakai juga oleh Tools)
+    // Helper statis 
     // ------------------------------------------------------------------
 
     public static function validIp($ip): bool
@@ -2261,7 +2274,7 @@ class RexzzyGuardController extends Controller
 
     public static function config(): array
     {
-        $cfg = ['v1' => false, 'v2' => false, 'antikill' => false, 'proxy' => false, 'captcha' => false, 'whitelist' => [], 'node_ips' => []];
+        $cfg = ['proxy' => false, 'captcha' => false, 'layer7' => false, 'layer4' => false, 'antiproxy' => false, 'antikill' => false, 'whitelist' => [], 'node_ips' => []];
 
         try {
             $path = self::DIR . '/config.json';
@@ -2286,10 +2299,6 @@ class RexzzyGuardController extends Controller
             }
         } catch (\Throwable $e) {
             // pakai default
-        }
-
-        if ($cfg['v2']) {
-            $cfg['v1'] = false;
         }
 
         return $cfg;
@@ -2344,12 +2353,12 @@ class RexzzyGuardController extends Controller
 
     private static function save(array $cfg): bool
     {
-        $out = [
-            'v1' => (bool) $cfg['v1'],
-            'v2' => (bool) $cfg['v2'],
-            'antikill' => (bool) $cfg['antikill'],
-            'proxy' => (bool) $cfg['proxy'],
-            'captcha' => (bool) $cfg['captcha'],
+        $flags = [];
+        foreach (self::FLAGS as $k) {
+            $flags[$k] = !empty($cfg[$k]);
+        }
+
+        $out = $flags + [
             'whitelist' => array_values($cfg['whitelist']),
             'node_ips' => self::nodeIps(),
         ];
@@ -2398,6 +2407,14 @@ class RexzzyGuardController extends Controller
         ]);
     }
 
+    public function live(Request $request)
+    {
+        $this->authorizeOwner($request);
+        $state = self::state();
+
+        return response()->json(['active' => $state !== null, 'state' => $state])->header('Cache-Control', 'no-store');
+    }
+
     public function toggle(Request $request): RedirectResponse
     {
         $this->authorizeOwner($request);
@@ -2412,17 +2429,9 @@ class RexzzyGuardController extends Controller
         $cfg = self::config();
         $cfg[$key] = $on;
 
-        // V1 dan V2 saling menggantikan (V2 sudah mencakup V1)
-        if ($on && $key === 'v1') {
-            $cfg['v2'] = false;
-        }
-        if ($on && $key === 'v2') {
-            $cfg['v1'] = false;
-        }
-
         // Anti-terkunci: IP admin yang sedang membuka panel otomatis di-whitelist
         $extra = '';
-        if ($on && in_array($key, ['v1', 'v2', 'captcha'], true)) {
+        if ($on && $key !== 'proxy') {
             $mine = (string) $request->ip();
             if (self::validPublicIp($mine) && !in_array($mine, $cfg['whitelist'], true)) {
                 $cfg['whitelist'][] = $mine;
@@ -2435,10 +2444,10 @@ class RexzzyGuardController extends Controller
                 ->with('rexzzy_error', 'Gagal menyimpan. Pastikan script install sudah dijalankan penuh (folder ' . self::DIR . ' dan config.json harus ada).');
         }
 
-        $names = ['v1' => 'ANTI DDOS V1', 'v2' => 'ANTI DDOS V2', 'antikill' => 'ANTI KILL', 'proxy' => 'Mode proxy/Cloudflare', 'captcha' => 'CAPTCHA'];
+        $names = ['proxy' => 'Mode proxy/Cloudflare', 'captcha' => 'CAPTCHA', 'layer7' => 'Layer 7', 'layer4' => 'Layer 4', 'antiproxy' => 'Anti Proxy', 'antikill' => 'Anti Kill SSH'];
 
         return redirect()->route('admin.guard')
-            ->with('rexzzy_ok', $names[$key] . ($on ? ' diaktifkan' : ' dinonaktifkan') . '. Diterapkan dalam ±5 detik.' . $extra);
+            ->with('rexzzy_ok', $names[$key] . ($on ? ' diaktifkan' : ' dinonaktifkan') . '. Diproses di latar belakang, lihat status di halaman ini.' . $extra);
     }
 
     public function addWhitelist(Request $request): RedirectResponse
@@ -2495,7 +2504,7 @@ class RexzzyGuardController extends Controller
     }
 
     // ------------------------------------------------------------------
-    // Aksi cepat (dari halaman Anti DDoS dan dari Tools)
+    // Aksi cepat (dari halaman Anti DDoS)
     // ------------------------------------------------------------------
 
     public function block(Request $request): RedirectResponse
@@ -2584,6 +2593,96 @@ class RexzzyGuardController extends Controller
 
         return redirect()->back()->with('rexzzy_ok', 'Perintah Kill SSH untuk PID ' . $pid . ' dikirim.');
     }
+
+    public function mapData(Request $request)
+    {
+        $this->authorizeOwner($request);
+        $state = self::state();
+
+        if ($state === null) {
+            return response()->json(['active' => false]);
+        }
+
+        $list = [];
+        foreach (array_slice($state['bans'] ?? [], 0, 60) as $b) {
+            $list[$b['ip']] = ['kind' => 'ban', 'detail' => (string) $b['reason']];
+        }
+        foreach ($state['top'] ?? [] as $t) {
+            if (!isset($list[$t['ip']])) {
+                $list[$t['ip']] = [
+                    'kind' => (!empty($t['sus']) && empty($t['wl'])) ? 'sus' : 'ok',
+                    'detail' => $t['conns'] . ' TCP, ' . $t['syn'] . ' SYN, ' . $t['udp'] . ' UDP',
+                ];
+            }
+        }
+
+        $host = (string) parse_url((string) config('app.url'), PHP_URL_HOST);
+        $serverIp = $host !== '' ? gethostbyname($host) : '';
+        $geo = $this->locate(array_merge(array_keys($list), [$serverIp]));
+
+        $points = [];
+        $attackers = 0;
+        foreach ($list as $ip => $row) {
+            if ($row['kind'] !== 'ok') {
+                $attackers++;
+            }
+            if (isset($geo[$ip])) {
+                $points[] = array_merge(['ip' => $ip], $row, $geo[$ip]);
+            }
+        }
+
+        return response()->json([
+            'active' => true,
+            'points' => $points,
+            'attackers' => $attackers,
+            'server' => $geo[$serverIp] ?? null,
+        ]);
+    }
+
+    private function locate(array $ips): array
+    {
+        $out = [];
+        $need = [];
+
+        foreach (array_unique($ips) as $ip) {
+            if (!self::validPublicIp($ip)) {
+                continue;
+            }
+            $hit = Cache::get('rx_geo_' . $ip);
+            if (is_array($hit)) {
+                if ($hit) {
+                    $out[$ip] = $hit;
+                }
+            } else {
+                $need[] = $ip;
+            }
+        }
+
+        if (!$need) {
+            return $out;
+        }
+
+        try {
+            $json = Http::timeout(6)->get('https://get.geojs.io/v1/ip/geo.json', ['ip' => implode(',', $need)])->json();
+            $rows = isset($json['ip']) ? [$json] : (array) $json;
+
+            foreach ($rows as $r) {
+                if (!isset($r['ip'])) {
+                    continue;
+                }
+                $geo = [];
+                if (isset($r['latitude'], $r['longitude']) && is_numeric($r['latitude']) && is_numeric($r['longitude'])) {
+                    $geo = ['lat' => (float) $r['latitude'], 'lon' => (float) $r['longitude'], 'country' => (string) ($r['country'] ?? '?')];
+                    $out[$r['ip']] = $geo;
+                }
+                Cache::put('rx_geo_' . $r['ip'], $geo, 86400);
+            }
+        } catch (\Throwable $e) {
+            // layanan lokasi tidak terjangkau: coba lagi di refresh berikutnya
+        }
+
+        return $out;
+    }
 }
 RXGUARDCTRL
 
@@ -2604,7 +2703,7 @@ cat > "$GUARD_VIEW" <<'RXGUARDVIEW'
 @endsection
 
 @section('content-header')
-    <h1>Anti DDoS<small>Aktifkan / nonaktifkan proteksi server.</small></h1>
+    <h1>Anti DDoS<small>CAPTCHA, proteksi berlapis, dan monitor serangan live.</small></h1>
     <ol class="breadcrumb">
         <li><a href="{{ route('admin.index') }}">Admin</a></li>
         <li class="active">Anti DDoS</li>
@@ -2612,247 +2711,405 @@ cat > "$GUARD_VIEW" <<'RXGUARDVIEW'
 @endsection
 
 @section('content')
-@php
-    $rgCards = [
-        'captcha' => [
-            'label' => 'CAPTCHA', 'icon' => 'fa-check-square-o',
-            'desc' => 'Pengunjung wajib lolos verifikasi captcha sebelum membuka panel, plus anti flood (rate limit). White IP tetap diverifikasi tetapi tidak pernah kena rate limit / 429. API & Wings tidak terpengaruh.',
-        ],
-        'v1' => [
-            'label' => 'ANTI DDOS V1', 'icon' => 'fa-shield',
-            'desc' => 'Proteksi ringan dan aman: batas koneksi per IP ke web/Wings/SFTP, rate-limit login SSH, buang paket invalid, dan filter SYN flood. Tidak memblokir otomatis.',
-        ],
-        'v2' => [
-            'label' => 'ANTI DDOS V2', 'icon' => 'fa-bolt',
-            'desc' => 'Mode ketat (sudah mencakup V1): limit lebih rendah, filter UDP/ICMP flood, dan blokir otomatis 1 jam untuk IP yang flood koneksi atau brute force SSH.',
-        ],
-        'antikill' => [
-            'label' => 'ANTI KILL', 'icon' => 'fa-heartbeat',
-            'desc' => 'Menjaga layanan penting (Wings, Nginx, PHP-FPM, MariaDB, Redis, queue panel, SSH) agar otomatis hidup lagi jika dimatikan atau di-kill.',
-        ],
-    ];
-    $m = $state !== null && isset($state['mode']) && is_array($state['mode']) ? $state['mode'] : [];
-    $banList = $state !== null && isset($state['bans']) && is_array($state['bans']) ? $state['bans'] : [];
-    $svcList = $state !== null && isset($state['services']) && is_array($state['services']) ? $state['services'] : [];
-    $errList = $state !== null && isset($state['errors']) && is_array($state['errors']) ? $state['errors'] : [];
-@endphp
 <style>
-    .rg-grid{display:flex;flex-wrap:wrap;gap:18px;}
-    .rg-card{flex:1 1 260px;padding:16px;border:2px solid var(--rx-border,#d2d6de);border-radius:8px;background:var(--rx-box,#ffffff);color:var(--rx-text,#333333);position:relative;}
-    .rg-card.rg-on{border-color:#00a65a;box-shadow:0 0 0 3px rgba(0,166,90,.22);}
-    .rg-card h4{margin:0 0 6px;font-weight:700;letter-spacing:.5px;}
-    .rg-card h4 .fa{margin-right:6px;}
-    .rg-card p{font-size:12px;opacity:.8;min-height:72px;}
-    .rg-badge{position:absolute;top:14px;right:14px;font-size:10px;font-weight:700;padding:3px 8px;border-radius:10px;letter-spacing:.5px;color:#ffffff;background:#8a8f98;}
-    .rg-on .rg-badge{background:#00a65a;}
-
-    /* Switch gaya iOS */
-    .rg-row{display:flex;align-items:center;justify-content:space-between;margin-top:8px;}
-    .rg-state{font-weight:700;font-size:13px;letter-spacing:.5px;}
-    .rg-switch{position:relative;display:inline-block;width:64px;height:34px;padding:0;border:0;border-radius:34px;background:#9a9a9a;cursor:pointer;outline:none;transition:background .25s ease;flex-shrink:0;}
-    .rg-switch:before{content:"";position:absolute;top:3px;left:3px;width:28px;height:28px;border-radius:50%;background:#ffffff;box-shadow:0 1px 4px rgba(0,0,0,.35);transition:transform .25s ease,width .15s ease;}
-    .rg-switch.rg-sw-on{background:#4cd964;}
-    .rg-switch.rg-sw-on:before{transform:translateX(30px);}
-    .rg-switch:active:before{width:32px;}
-    .rg-switch.rg-sw-on:active:before{transform:translateX(26px);}
+    .rg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:16px;}
+    .rg-tile{background:var(--rx-box,#161b26);color:var(--rx-text,#e5e7eb);border:1px solid var(--rx-border,#2a3242);border-radius:10px;padding:10px 12px;min-width:0;}
+    .rg-tile span{display:block;font-size:11px;opacity:.7;}
+    .rg-tile b{display:block;font-size:20px;line-height:1.35;overflow-wrap:anywhere;}
+    .rg-h{margin:4px 0 8px;font-weight:700;font-size:15px;}
+    .rg-banner{padding:14px 16px;border-radius:10px;margin-bottom:16px;color:#fff;font-weight:700;background:#6b7280;}
+    .rg-banner.l0{background:#00875a;}.rg-banner.l1{background:#b45309;}.rg-banner.l2{background:#c81e3a;}
+    .rg-banner small{display:block;color:#fff;font-weight:400;margin-top:2px;}
+    .rg-charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;margin-bottom:16px;}
+    .rg-charts canvas{display:block;width:100%;height:110px;}
+    .rg-two{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:0 16px;}
+    .rg-two>.box{min-width:0;}
+    .rg-scroll{max-height:340px;overflow:auto;}
+    .rg-scroll td{overflow-wrap:anywhere;}
+    .rg-switch{position:relative;width:64px;height:34px;padding:0;border:0;border-radius:34px;background:#9a9a9a;cursor:pointer;flex-shrink:0;}
+    .rg-switch:before{content:"";position:absolute;top:3px;left:3px;width:28px;height:28px;border-radius:50%;background:#fff;transition:transform .25s;}
+    .rg-switch.on{background:#4cd964;}.rg-switch.on:before{transform:translateX(30px);}
+    .rg-flex{display:flex;justify-content:space-between;align-items:center;gap:16px;}
+    /* tema dark: hanya berlaku di halaman Anti DDoS */
+    html body .content-wrapper,html body .right-side{background:#0b0f17!important;color:#e5e7eb!important;}
+    html body .content-header>h1,html body .content-header>h1>small,html body .rg-h,html body .rg-h small{color:#e5e7eb!important;}
+    html body .content-header>.breadcrumb>li>a,html body .content-header>.breadcrumb>.active{color:#94a3b8!important;}
+    html body .content-wrapper .content .box{background:#161b26!important;color:#e5e7eb!important;border-color:#2a3242!important;box-shadow:none!important;}
+    html body .content-wrapper .content .box.box-primary{border-top-color:#3b82f6!important;}
+    html body .content-wrapper .content .box-header,html body .content-wrapper .content .box-body,html body .content-wrapper .content .box-footer{background:#161b26!important;color:#e5e7eb!important;border-color:#2a3242!important;}
+    html body .content-wrapper .content .box-header .box-title{color:#f3f4f6!important;}
+    html body .content-wrapper .content hr{border-color:#2a3242!important;}
+    html body .content-wrapper .content .text-muted{color:#94a3b8!important;}
+    html body .content-wrapper .content .table,html body .content-wrapper .content .table>tbody>tr>td,html body .content-wrapper .content .table>tbody>tr>th{color:#e5e7eb!important;border-color:#2a3242!important;background:transparent!important;}
+    html body .content-wrapper .content .table-hover>tbody>tr:hover{background:#1f2737!important;}
+    html body .content-wrapper .content .form-control{background:#0f141e!important;color:#e5e7eb!important;border-color:#2a3242!important;}
+    html body .content-wrapper .content .btn-default{background:#222a3a!important;color:#e5e7eb!important;border-color:#374151!important;}
+    html body .content-wrapper .content .rg-switch{background:#4b5563!important;}html body .content-wrapper .content .rg-switch.on{background:#22c55e!important;}
+    html body .content-wrapper .content .alert-success{background:#064e3b!important;border-color:#065f46!important;color:#d1fae5!important;}
+    html body .content-wrapper .content .alert-danger{background:#7f1d1d!important;border-color:#991b1b!important;color:#fee2e2!important;}
+    html body .content-wrapper .content .alert-warning{background:#78350f!important;border-color:#92400e!important;color:#fef3c7!important;}
 </style>
 
-<div class="row">
-    <div class="col-xs-12">
-        @if(session('rexzzy_ok'))
-            <div class="alert alert-success">{{ session('rexzzy_ok') }}</div>
-        @endif
-        @if(session('rexzzy_error'))
-            <div class="alert alert-danger">{{ session('rexzzy_error') }}</div>
-        @endif
+@if(session('rexzzy_ok'))
+    <div class="alert alert-success">{{ session('rexzzy_ok') }}</div>
+@endif
+@if(session('rexzzy_error'))
+    <div class="alert alert-danger">{{ session('rexzzy_error') }}</div>
+@endif
 
-        @if($state === null)
-            <div class="alert alert-warning">
-                <strong>Layanan Guard belum berjalan.</strong> Pengaturan di bawah baru berlaku setelah layanan aktif.
-                Cek di VPS: <code>systemctl status rexzzy-guard</code> (atau jalankan ulang script install sebagai root).
+<div class="box box-primary">
+    <div class="box-header with-border"><h3 class="box-title"><i class="fa fa-check-square-o"></i> CAPTCHA</h3></div>
+    <div class="box-body">
+        <form method="POST" action="{{ route('admin.guard.toggle') }}" class="rg-flex">
+            {{ csrf_field() }}
+            <input type="hidden" name="key" value="captcha">
+            <input type="hidden" name="value" value="{{ !empty($cfg['captcha']) ? 'off' : 'on' }}">
+            <div>
+                <strong>{{ !empty($cfg['captcha']) ? 'AKTIF' : 'NONAKTIF' }}</strong>
+                <div class="text-muted">Pengunjung wajib lolos verifikasi sebelum membuka panel, plus rate limit. White IP tetap diverifikasi tetapi tidak kena 429. API dan Wings tidak terpengaruh.</div>
             </div>
-        @else
-            <div class="alert alert-success" style="margin-bottom:15px;">
-                Layanan Guard <strong>aktif</strong> • terakhir update {{ date('H:i:s', (int) $state['ts']) }}
-                @if(isset($state['rules_ok']) && !$state['rules_ok'])
-                    • <strong>aturan firewall gagal diterapkan sebagian</strong>
-                @endif
+            <button type="submit" class="rg-switch {{ !empty($cfg['captcha']) ? 'on' : '' }}" aria-label="CAPTCHA"></button>
+        </form>
+        <hr>
+        <form method="POST" action="{{ route('admin.guard.toggle') }}" class="rg-flex">
+            {{ csrf_field() }}
+            <input type="hidden" name="key" value="proxy">
+            <input type="hidden" name="value" value="{{ !empty($cfg['proxy']) ? 'off' : 'on' }}">
+            <div>
+                <strong>Panel di belakang Cloudflare / proxy: {{ !empty($cfg['proxy']) ? 'YA' : 'TIDAK' }}</strong>
+                <div class="text-muted">Pengaturan pendukung untuk CAPTCHA, bukan proteksi tambahan.</div>
             </div>
-        @endif
-
-        <div class="box box-primary">
-            <div class="box-header with-border">
-                <h3 class="box-title"><i class="fa fa-bolt"></i> Proteksi</h3>
-            </div>
-            <div class="box-body">
-                <div class="rg-grid">
-                    @foreach($rgCards as $rgKey => $rgC)
-                        @php $on = !empty($cfg[$rgKey]); @endphp
-                        <div class="rg-card {{ $on ? 'rg-on' : '' }}">
-                            <span class="rg-badge">{{ $on ? 'AKTIF' : 'NONAKTIF' }}</span>
-                            <h4><i class="fa {{ $rgC['icon'] }}"></i> {{ $rgC['label'] }}</h4>
-                            <p>{{ $rgC['desc'] }}</p>
-                            <form method="POST" action="{{ route('admin.guard.toggle') }}">
-                                {{ csrf_field() }}
-                                <input type="hidden" name="key" value="{{ $rgKey }}">
-                                <input type="hidden" name="value" value="{{ $on ? 'off' : 'on' }}">
-                                <div class="rg-row">
-                                    <span class="rg-state">{{ $on ? 'Aktif' : 'Nonaktif' }}</span>
-                                    <button type="submit" class="rg-switch {{ $on ? 'rg-sw-on' : '' }}" title="{{ $on ? 'Klik untuk menonaktifkan' : 'Klik untuk mengaktifkan' }}" aria-label="{{ $rgC['label'] }}"></button>
-                                </div>
-                            </form>
-                        </div>
-                    @endforeach
-                </div>
-            </div>
-            <div class="box-footer">
-                <span class="text-muted">V1 dan V2 saling menggantikan (mengaktifkan salah satu mematikan yang lain). ANTI KILL dan CAPTCHA berjalan terpisah. IP kamu ({{ $myIp }}) otomatis masuk whitelist saat V1/V2/CAPTCHA diaktifkan. CAPTCHA memasang/memulihkan public/index.php panel otomatis dalam ±5 detik.</span>
-            </div>
-        </div>
-
-        <div class="box box-primary">
-            <div class="box-header with-border">
-                <h3 class="box-title"><i class="fa fa-cloud"></i> Panel di belakang Cloudflare / proxy</h3>
-            </div>
-            <form method="POST" action="{{ route('admin.guard.toggle') }}">
-                {{ csrf_field() }}
-                <input type="hidden" name="key" value="proxy">
-                <input type="hidden" name="value" value="{{ !empty($cfg['proxy']) ? 'off' : 'on' }}">
-                <div class="box-body">
-                    <p class="text-muted">
-                        Jika panel kamu lewat Cloudflare atau reverse proxy, semua pengunjung terlihat berasal dari beberapa IP proxy saja.
-                        Aktifkan mode ini agar batas koneksi per IP dan blokir otomatis tidak diterapkan ke port web (80/443) dan tidak memblokir proxy.
-                    </p>
-                    <button type="submit" class="btn {{ !empty($cfg['proxy']) ? 'btn-danger' : 'btn-primary' }}">
-                        {{ !empty($cfg['proxy']) ? 'Nonaktifkan mode proxy' : 'Aktifkan mode proxy' }}
-                    </button>
-                    <span class="label label-{{ !empty($cfg['proxy']) ? 'success' : 'default' }}" style="margin-left:8px;">{{ !empty($cfg['proxy']) ? 'AKTIF' : 'NONAKTIF' }}</span>
-                </div>
-            </form>
-        </div>
-
-        <div class="box box-primary">
-            <div class="box-header with-border">
-                <h3 class="box-title"><i class="fa fa-check-circle"></i> Whitelist IP</h3>
-            </div>
-            <form method="POST" action="{{ route('admin.guard.whitelist.add') }}">
-                {{ csrf_field() }}
-                <div class="box-body">
-                    <p class="text-muted">IP di whitelist tidak pernah dibatasi atau diblokir (termasuk rate limit / 429 CAPTCHA, tetapi tetap harus lolos verifikasi captcha). IP node (Wings) dan IP lokal VPS otomatis masuk whitelist.</p>
-                    <div class="input-group">
-                        <input type="text" name="ips" class="form-control" placeholder="Contoh: 1.2.3.4 atau 1.2.3.4,5.6.7.8" autocomplete="off">
-                        <span class="input-group-btn">
-                            <button type="submit" class="btn btn-primary"><i class="fa fa-plus"></i> Tambahkan</button>
-                        </span>
-                    </div>
-                </div>
-            </form>
-            <div class="box-body table-responsive no-padding">
-                @if(count($cfg['whitelist']) === 0)
-                    <p class="text-muted" style="padding:6px 15px 12px;margin:0;">Whitelist manual masih kosong.</p>
-                @else
-                    <table class="table table-hover">
-                        <thead><tr><th>IP</th><th class="text-right">Aksi</th></tr></thead>
-                        <tbody>
-                            @foreach($cfg['whitelist'] as $wip)
-                                <tr>
-                                    <td><code>{{ $wip }}</code>@if($wip === $myIp) <span class="label label-success">IP kamu</span>@endif</td>
-                                    <td class="text-right">
-                                        <form method="POST" action="{{ route('admin.guard.whitelist.remove') }}" style="display:inline;">
-                                            {{ csrf_field() }}
-                                            <input type="hidden" name="ip" value="{{ $wip }}">
-                                            <button type="submit" class="btn btn-xs btn-danger"><i class="fa fa-trash"></i> Hapus</button>
-                                        </form>
-                                    </td>
-                                </tr>
-                            @endforeach
-                        </tbody>
-                    </table>
-                @endif
-            </div>
-        </div>
-
-        <div class="box box-primary">
-            <div class="box-header with-border">
-                <h3 class="box-title"><i class="fa fa-ban"></i> IP terblokir</h3>
-                @if(count($banList) > 0)
-                    <div class="box-tools pull-right">
-                        <form method="POST" action="{{ route('admin.guard.unblock') }}" style="display:inline;">
-                            {{ csrf_field() }}
-                            <input type="hidden" name="ip" value="all">
-                            <button type="submit" class="btn btn-xs btn-default"><i class="fa fa-unlock"></i> Buka semua</button>
-                        </form>
-                    </div>
-                @endif
-            </div>
-            <div class="box-body table-responsive no-padding">
-                @if(count($banList) === 0)
-                    <p class="text-muted" style="padding:12px 15px;margin:0;">Tidak ada IP yang sedang diblokir.</p>
-                @else
-                    <table class="table table-hover">
-                        <thead><tr><th>IP</th><th>Alasan</th><th>Sampai</th><th class="text-right">Aksi</th></tr></thead>
-                        <tbody>
-                            @foreach($banList as $b)
-                                <tr>
-                                    <td><code>{{ $b['ip'] }}</code></td>
-                                    <td>{{ $b['reason'] }}</td>
-                                    <td>{{ (int) $b['until'] > 0 ? date('d M H:i', (int) $b['until']) : 'permanen' }}</td>
-                                    <td class="text-right">
-                                        <form method="POST" action="{{ route('admin.guard.unblock') }}" style="display:inline;">
-                                            {{ csrf_field() }}
-                                            <input type="hidden" name="ip" value="{{ $b['ip'] }}">
-                                            <button type="submit" class="btn btn-xs btn-default"><i class="fa fa-unlock"></i> Buka blokir</button>
-                                        </form>
-                                    </td>
-                                </tr>
-                            @endforeach
-                        </tbody>
-                    </table>
-                @endif
-            </div>
-        </div>
-
-        @if(count($svcList) > 0)
-        <div class="box box-primary">
-            <div class="box-header with-border">
-                <h3 class="box-title"><i class="fa fa-heartbeat"></i> Layanan yang dijaga (Anti Kill)</h3>
-            </div>
-            <div class="box-body table-responsive no-padding">
-                <table class="table table-hover">
-                    <thead><tr><th>Layanan</th><th>Status</th></tr></thead>
-                    <tbody>
-                        @foreach($svcList as $svc)
-                            <tr>
-                                <td>{{ $svc['name'] }}</td>
-                                <td><span class="label label-{{ !empty($svc['active']) ? 'success' : 'danger' }}">{{ !empty($svc['active']) ? 'berjalan' : 'mati' }}</span></td>
-                            </tr>
-                        @endforeach
-                    </tbody>
-                </table>
-            </div>
-            <div class="box-footer">
-                <span class="text-muted small">Jika ANTI KILL aktif, layanan di atas yang mati akan dihidupkan lagi otomatis. Nonaktifkan ANTI KILL sebelum mematikan layanan secara sengaja (misal update).</span>
-            </div>
-        </div>
-        @endif
-
-        @if(count($errList) > 0)
-            <div class="alert alert-warning">
-                <strong>Catatan Guard:</strong>
-                <ul style="margin:6px 0 0;padding-left:18px;">
-                    @foreach($errList as $er)
-                        <li>{{ $er }}</li>
-                    @endforeach
-                </ul>
-            </div>
-        @endif
+            <button type="submit" class="rg-switch {{ !empty($cfg['proxy']) ? 'on' : '' }}" aria-label="Mode proxy"></button>
+        </form>
     </div>
 </div>
+
+<div class="box box-primary">
+    <div class="box-header with-border"><h3 class="box-title"><i class="fa fa-shield"></i> Proteksi Server</h3></div>
+    <div class="box-body">
+        @foreach([
+            'layer7' => ['Anti DDoS Layer 7', 'Rate limit HTTP/HTTPS di nginx + fail2ban.'],
+            'layer4' => ['Anti DDoS Layer 4', 'Firewall TCP/UDP/ICMP + anti botnet.'],
+            'antiproxy' => ['Anti Proxy', 'Blokir IP proxy/Tor yang terdaftar.'],
+            'antikill' => ['Anti Kill SSH', 'Watchdog sshd + anti brute force.'],
+        ] as $key => $info)
+            <form method="POST" action="{{ route('admin.guard.toggle') }}" class="rg-flex">
+                {{ csrf_field() }}
+                <input type="hidden" name="key" value="{{ $key }}">
+                <input type="hidden" name="value" value="{{ !empty($cfg[$key]) ? 'off' : 'on' }}">
+                <div>
+                    <strong>{{ $info[0] }}</strong> <span class="label label-default" id="mod-{{ $key }}">memuat</span>
+                    <div class="text-muted">{{ $info[1] }}</div>
+                </div>
+                <button type="submit" class="rg-switch {{ !empty($cfg[$key]) ? 'on' : '' }}" aria-label="{{ $info[0] }}"></button>
+            </form>
+            @if(!$loop->last)<hr>@endif
+        @endforeach
+    </div>
+</div>
+
+<div class="rg-banner" id="rg-banner">Memuat data live...<small></small></div>
+<div id="rg-warn"></div>
+
+<h4 class="rg-h">Live sekarang</h4>
+<div class="rg-grid" id="g-live"></div>
+<div class="rg-charts" id="rg-charts"></div>
+<h4 class="rg-h">Total diterima hari ini</h4>
+<div class="rg-grid" id="g-today"></div>
+<h4 class="rg-h">Total sejak monitor dipasang <small id="rg-since"></small></h4>
+<div class="rg-grid" id="g-all"></div>
+<h4 class="rg-h">HTTP (60 detik terakhir)</h4>
+<div class="rg-grid" id="g-http"></div>
+<h4 class="rg-h">Jaringan dan koneksi</h4>
+<div class="rg-grid" id="g-net"></div>
+<h4 class="rg-h">Kondisi VPS</h4>
+<div class="rg-grid" id="g-sys"></div>
+
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+    #rx-map{height:360px;background:#0b1020;z-index:1;}
+    #rx-map .leaflet-tile{filter:invert(1) hue-rotate(180deg) brightness(.9) contrast(.9);}
+    .rx-line{stroke-dasharray:8 10;animation:rxdash 1s linear infinite;}
+    @keyframes rxdash{to{stroke-dashoffset:-18;}}
+</style>
+<div class="box box-primary">
+    <div class="box-header with-border">
+        <h3 class="box-title"><i class="fa fa-globe"></i> Peta Serangan Live</h3>
+    </div>
+    <div class="box-body no-padding"><div id="rx-map"></div></div>
+    <div class="box-footer">
+        <span id="rx-map-info">Memuat data...</span><br>
+        <span class="text-muted small">Merah: diblokir. Oranye: mencurigakan. Hijau: koneksi biasa. Lokasi IP bersifat perkiraan (layanan geojs.io).</span>
+    </div>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    var info = document.getElementById('rx-map-info');
+    if (!window.L) { info.textContent = 'Library peta gagal dimuat.'; return; }
+    var map = L.map('rx-map', {worldCopyJump: true, scrollWheelZoom: false}).setView([5, 110], 2);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 8, attribution: '&copy; OpenStreetMap'}).addTo(map);
+    var layer = L.layerGroup().addTo(map);
+    var colors = {ban: '#ff3b5c', sus: '#ffa726', ok: '#2ee6a6'};
+    function tip(p) {
+        var d = document.createElement('div');
+        d.textContent = p.ip + ' | ' + p.country + ' | ' + p.detail;
+        return d;
+    }
+    function load() {
+        fetch('{{ route('admin.guard.map') }}', {credentials: 'same-origin', headers: {'Accept': 'application/json'}})
+            .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+            .then(function (d) {
+                layer.clearLayers();
+                if (!d.active) { info.textContent = 'Layanan Guard tidak aktif.'; return; }
+                d.points.forEach(function (p) {
+                    var c = colors[p.kind];
+                    L.circleMarker([p.lat, p.lon], {radius: p.kind === 'ok' ? 4 : 7, color: c, fillOpacity: .8}).bindPopup(tip(p)).addTo(layer);
+                    if (d.server && p.kind !== 'ok') {
+                        L.polyline([[p.lat, p.lon], [d.server.lat, d.server.lon]], {color: c, weight: 2, className: 'rx-line'}).addTo(layer);
+                    }
+                });
+                if (d.server) L.circleMarker([d.server.lat, d.server.lon], {radius: 9, color: '#38bdf8', fillOpacity: 1}).bindPopup('Server panel').addTo(layer);
+                info.textContent = d.attackers + ' IP penyerang/mencurigakan, ' + d.points.length + ' titik terpetakan.';
+            })
+            .catch(function () { info.textContent = 'Gagal mengambil data peta.'; });
+    }
+    load();
+    setInterval(function () { if (!document.hidden) load(); }, 10000);
+});
+</script>
+
+<div id="rg-tables" class="rg-two"></div>
+
+<div class="box box-primary">
+    <div class="box-header with-border"><h3 class="box-title"><i class="fa fa-check-circle"></i> Whitelist IP</h3></div>
+    <div class="box-body">
+        <form method="POST" action="{{ route('admin.guard.whitelist.add') }}">
+            {{ csrf_field() }}
+            <div class="input-group">
+                <input type="text" name="ips" class="form-control" placeholder="1.2.3.4 atau 1.2.3.4,5.6.7.8" autocomplete="off">
+                <span class="input-group-btn"><button type="submit" class="btn btn-primary">Tambahkan</button></span>
+            </div>
+        </form>
+        <p class="text-muted" style="margin-top:8px;">IP kamu: {{ $myIp }}</p>
+        @foreach($cfg['whitelist'] as $wip)
+            <form method="POST" action="{{ route('admin.guard.whitelist.remove') }}" style="display:inline-block;margin:0 6px 6px 0;">
+                {{ csrf_field() }}
+                <input type="hidden" name="ip" value="{{ $wip }}">
+                <button type="submit" class="btn btn-xs btn-default" title="Hapus dari whitelist">{{ $wip }} <i class="fa fa-times"></i></button>
+            </form>
+        @endforeach
+    </div>
+</div>
+
+<form method="POST" id="rg-act" style="display:none;">
+    {{ csrf_field() }}
+    <input type="hidden" name="ip"><input type="hidden" name="pid">
+</form>
+
+<script>
+(function () {
+    var URLS = {
+        live: "{{ route('admin.guard.live') }}",
+        block: "{{ route('admin.guard.block') }}",
+        unblock: "{{ route('admin.guard.unblock') }}",
+        kill: "{{ route('admin.guard.kill') }}"
+    };
+    var $id = function (i) { return document.getElementById(i); };
+    // Semua data dari log ditulis lewat textContent (aman dari XSS)
+    function el(tag, cls, text) {
+        var n = document.createElement(tag);
+        if (cls) n.className = cls;
+        if (text !== undefined) n.textContent = text;
+        return n;
+    }
+    function num(v) { return Number(v || 0).toLocaleString('id-ID'); }
+    function size(v) {
+        var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0; v = Number(v || 0);
+        while (v >= 1024 && i < 4) { v /= 1024; i++; }
+        return v.toFixed(i ? 1 : 0) + ' ' + u[i];
+    }
+    function when(t) { return new Date(t * 1000).toLocaleString('id-ID', {day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit'}); }
+    function tiles(id, rows) {
+        var box = $id(id); box.textContent = '';
+        rows.forEach(function (r) {
+            var t = el('div', 'rg-tile'); t.appendChild(el('span', '', r[0])); t.appendChild(el('b', '', r[1])); box.appendChild(t);
+        });
+    }
+
+    var CHARTS = [['rps', 'Request HTTP / detik', '#3b82f6'], ['pps', 'Paket masuk / detik', '#8b5cf6'],
+                  ['mbps', 'Bandwidth masuk (Mbit/s)', '#10b981'], ['tx_mbps', 'Bandwidth keluar (Mbit/s)', '#14b8a6'],
+                  ['udp', 'Datagram UDP / detik', '#f59e0b'], ['syn', 'Half-open (SYN)', '#ef4444']];
+    CHARTS.forEach(function (c) {
+        var t = el('div', 'rg-tile'); t.appendChild(el('span', '', c[1]));
+        var cv = el('canvas'); cv.id = 'c-' + c[0]; t.appendChild(cv); $id('rg-charts').appendChild(t);
+    });
+    function draw(key, color, hist) {
+        var cv = $id('c-' + key), dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+        cv.width = w * dpr; cv.height = h * dpr;
+        var g = cv.getContext('2d'); g.scale(dpr, dpr);
+        var vals = hist.map(function (p) { return p[key] || 0; }), max = Math.max.apply(null, vals.concat([1]));
+        var x = function (i) { return w - (vals.length - 1 - i) * (w / 149); };
+        var y = function (v) { return h - 2 - (v / max) * (h - 18); };
+        g.strokeStyle = color; g.lineWidth = 2; g.beginPath();
+        vals.forEach(function (v, i) { if (i) g.lineTo(x(i), y(v)); else g.moveTo(x(i), y(v)); });
+        g.stroke();
+        g.fillStyle = getComputedStyle(cv).color; g.font = '11px sans-serif';
+        g.fillText('maks ' + num(max) + '  |  kini ' + num(vals[vals.length - 1]), 0, 11);
+    }
+
+    var boxes = {};
+    function table(id, title, heads, rows) {
+        if (!boxes[id]) {
+            var b = el('div', 'box box-primary'), hd = el('div', 'box-header with-border');
+            hd.appendChild(el('h3', 'box-title', title)); b.appendChild(hd);
+            var body = el('div', 'box-body no-padding table-responsive rg-scroll'); b.appendChild(body);
+            $id('rg-tables').appendChild(b); boxes[id] = body;
+        }
+        var wrap = boxes[id], top = wrap.scrollTop;
+        wrap.textContent = '';
+        if (!rows.length) { var p = el('p', 'text-muted', 'Belum ada data.'); p.style.padding = '10px 15px'; wrap.appendChild(p); return; }
+        var t = el('table', 'table table-hover'), tr = el('tr');
+        heads.forEach(function (h) { tr.appendChild(el('th', '', h)); }); t.appendChild(tr);
+        rows.forEach(function (r) {
+            var line = el('tr');
+            r.forEach(function (c) {
+                var td = el('td');
+                if (c instanceof Node) td.appendChild(c); else td.textContent = c;
+                line.appendChild(td);
+            });
+            t.appendChild(line);
+        });
+        wrap.appendChild(t); wrap.scrollTop = top;
+    }
+    function button(text, cls, url, field, value, ask) {
+        var b = el('button', 'btn btn-xs ' + cls, text); b.type = 'button';
+        b.onclick = function () {
+            if (ask && !window.confirm(ask)) return;
+            var f = $id('rg-act'); f.action = url; f.elements.ip.value = ''; f.elements.pid.value = ''; f.elements[field].value = value; f.submit();
+        };
+        return b;
+    }
+    function label(text, kind) { return el('span', 'label label-' + kind, text); }
+
+    function banner(level, title, sub) {
+        var b = $id('rg-banner'); b.className = 'rg-banner ' + (level === null ? '' : 'l' + level);
+        b.textContent = title; b.appendChild(el('small', '', sub));
+    }
+    function warn(list) {
+        var w = $id('rg-warn'); w.textContent = '';
+        list.forEach(function (m) { w.appendChild(el('div', 'alert alert-warning', m)); });
+    }
+
+    function modules(list) {
+        ['layer7', 'layer4', 'antiproxy', 'antikill'].forEach(function (k) {
+            var n = $id('mod-' + k), m = (list || {})[k];
+            if (!n) return;
+            var v = !m ? ['tidak diketahui', 'default'] : m.busy ? ['memproses...', 'warning']
+                : m.error ? ['gagal', 'danger'] : m.installed ? ['aktif', 'success'] : ['nonaktif', 'default'];
+            n.textContent = v[0]; n.className = 'label label-' + v[1];
+            n.title = (m && m.error) || '';
+        });
+    }
+
+    function render(s) {
+        modules(s.modules);
+        var r = s.rates, h = s.http, m = h.minute, day = s.totals.today, all = s.totals.all, n = s.net, sys = s.system, st = s.states;
+        var lv = s.attack.level;
+        var ly = (s.attack.layers || []).join(' + ');
+        banner(lv, ['NORMAL', 'WASPADA: trafik tinggi' + (ly ? ' di ' + ly : ''), 'SEDANG DISERANG MENGGUNAKAN: ' + ly][lv],
+            (s.attack.reasons.join(' • ') || 'Tidak ada ambang serangan yang terlewati.') + ' (update ' + when(s.ts) + ')');
+        var notes = (s.errors || []).slice();
+        if (!h.log) notes.push('Log akses nginx belum ditemukan, jadi angka HTTP masih nol. Jalankan ulang pr17.sh atau cek konfigurasi nginx.');
+        warn(notes);
+
+        tiles('g-live', [['Request/detik', num(r.rps)], ['Puncak request/detik (5 mnt)', num(s.peak.rps)], ['Paket masuk/detik', num(r.pps)],
+            ['Puncak paket/detik', num(s.peak.pps)], ['Masuk (Mbit/s)', num(r.mbps)], ['Puncak masuk (Mbit/s)', num(s.peak.mbps)],
+            ['Keluar (Mbit/s)', num(r.tx_mbps)], ['Paket keluar/detik', num(r.tx_pps)], ['Segmen TCP/detik', num(r.tcp_ps)],
+            ['Koneksi TCP baru/detik', num(r.tcp_new_ps)], ['UDP diterima/detik', num(r.udp_ps)], ['ICMP/detik', num(r.icmp_ps)],
+            ['Paket dibuang kartu jaringan/detik', num(r.drop_ps)], ['IP unik terhubung', num(s.total.ips)]]);
+        CHARTS.forEach(function (c) { draw(c[0], c[2], s.history); });
+
+        function totals(id, t) {
+            tiles(id, [['Total request diterima', num(t.req)], ['HTTP diterima', num(t.http)], ['HTTPS diterima', num(t.https)],
+                ['Data HTTP terkirim', size(t.bytes)], ['Halaman captcha diakses', num(t.challenge)], ['Kena rate limit (429)', num(t.s429)],
+                ['Ditolak (403)', num(t.s403)], ['Error server (5xx)', num(t.s5xx)], ['Data masuk', size(t.rx_bytes)],
+                ['Paket diterima', num(t.rx_pkts)], ['Koneksi TCP diterima', num(t.tcp_new)], ['UDP diterima', num(t.udp_in)],
+                ['ICMP diterima', num(t.icmp_in)], ['Kejadian serangan', num(t.attacks)]]);
+        }
+        totals('g-today', day); totals('g-all', all);
+        $id('rg-since').textContent = '(' + when(s.totals.since) + ')';
+
+        tiles('g-http', [['Request', num(m.req)], ['HTTP', num(m.http)], ['HTTPS', num(m.https)], ['Sukses 2xx', num(m.s2xx)],
+            ['Redirect 3xx', num(m.s3xx)], ['Error klien 4xx', num(m.s4xx)], ['Error server 5xx', num(m.s5xx)],
+            ['429', num(m.s429)], ['403', num(m.s403)], ['Captcha', num(m.challenge)], ['Data terkirim', size(m.bytes)]]);
+        tiles('g-net', [['Established', num(st.established)], ['SYN_RECV', num(st.syn_recv)], ['SYN_SENT', num(st.syn_sent)],
+            ['TIME_WAIT', num(st.time_wait)], ['CLOSE_WAIT', num(st.close_wait)], ['Port listen', num(st.listen)],
+            ['Flow UDP', num(s.total.udp)], ['Conntrack', num(sys.ct) + ' / ' + num(sys.ct_max)], ['SYN cookies (sejak boot)', num(n.syncookies)],
+            ['Listen drop (sejak boot)', num(n.listen_drop)], ['Error TCP', num(n.tcp_err)], ['Error UDP', num(n.udp_err)],
+            ['UDP ke port tertutup', num(n.udp_noport)], ['IP terblokir', num(s.bans.length)],
+            ['Paket diblokir', num(s.dropped.pkts)], ['Data diblokir', size(s.dropped.bytes)]]);
+        var up = sys.uptime;
+        tiles('g-sys', [['CPU', sys.cpu + '%'], ['RAM', sys.ram + '%'], ['Disk', sys.disk + '%'], ['Load 1/5/15', sys.load.join(' / ')],
+            ['Uptime', Math.floor(up / 86400) + 'h ' + Math.floor(up % 86400 / 3600) + 'j ' + Math.floor(up % 3600 / 60) + 'm'],
+            ['CAPTCHA terpasang', s.captcha.installed ? 'Ya' : 'Tidak']]);
+
+        table('top', 'IP teraktif', ['IP', 'Req/mnt', 'TCP', 'SYN', 'UDP', 'Status', ''], s.top.map(function (p) {
+            return [p.ip, num(p.rpm), p.conns, p.syn, p.udp,
+                p.wl ? label('whitelist', 'default') : p.sus ? label('mencurigakan', 'danger') : label('normal', 'success'),
+                (p.public && !p.wl && p.ip.indexOf(':') < 0) ? button('Blokir', 'btn-danger', URLS.block, 'ip', p.ip, 'Blokir IP ' + p.ip + '?') : ''];
+        }));
+        table('recent', 'Request live terbaru', ['Waktu', 'IP', 'Metode', 'URL', 'Kode'], h.recent.map(function (q) {
+            return [new Date(q.t * 1000).toLocaleTimeString('id-ID'), q.ip, q.sc.toUpperCase() + ' ' + q.m, q.p, q.s];
+        }));
+        table('events', 'Riwayat serangan', ['Mulai', 'Selesai', 'Layer', 'Puncak', 'IP teratas', 'Pemicu'], s.events.map(function (e) {
+            var layers = [];
+            if (/request HTTP/.test(e.reason)) layers.push('LAYER 7');
+            if (/paket|SYN|UDP|Mbit/.test(e.reason)) layers.push('LAYER 4');
+            return [when(e.start), e.end ? when(e.end) : label('berlangsung', 'danger'), layers.join(' + '),
+                num(e.peak_rps) + ' req/s, ' + num(e.peak_pps) + ' pps, ' + num(e.peak_mbps) + ' Mbit/s', e.top_ip, e.reason];
+        }));
+        var bans = s.bans.map(function (b) { return [b.ip, b.reason, button('Buka', 'btn-default', URLS.unblock, 'ip', b.ip)]; });
+        if (bans.length) bans.push(['', '', button('Buka semua', 'btn-default', URLS.unblock, 'ip', 'all', 'Buka semua blokir?')]);
+        table('bans', 'IP terblokir', ['IP', 'Alasan', ''], bans);
+        table('path', 'URL paling sering (60 dtk)', ['URL', 'Hit'], h.path);
+        table('ua', 'User agent teratas (60 dtk)', ['User agent', 'Hit'], h.ua);
+        table('status', 'Kode status (60 dtk)', ['Kode', 'Hit'], h.status);
+        table('method', 'Metode HTTP (60 dtk)', ['Metode', 'Hit'], h.method);
+        table('ssh', 'Sesi SSH aktif', ['User', 'IP', 'Sejak', ''], s.ssh.map(function (x) {
+            return [x.user, x.ip, x.since, button('Putus', 'btn-danger', URLS.kill, 'pid', x.pid, 'Putus sesi SSH ' + x.user + '?')];
+        }));
+        table('fail', 'Login SSH gagal (10 mnt)', ['IP', 'Jumlah'], s.ssh_fail.map(function (x) { return [x.ip, x.count]; }));
+        table('svc', 'Status layanan (hanya pantau)', ['Layanan', 'Status'], s.services.map(function (x) {
+            return [x.name, x.active ? label('berjalan', 'success') : label('mati', 'danger')];
+        }));
+    }
+
+    function load() {
+        if (document.hidden) { setTimeout(load, 2000); return; }
+        fetch(URLS.live, {credentials: 'same-origin', cache: 'no-store', headers: {'Accept': 'application/json'}})
+            .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+            .then(function (d) {
+                if (!d.active) { modules(null); banner(null, 'Layanan Guard tidak aktif', 'Cek di VPS: systemctl status rexzzy-guard'); return; }
+                render(d.state);
+            })
+            .catch(function (e) { banner(null, 'Gagal mengambil data live', e.message); })
+            .then(function () { setTimeout(load, 2000); });
+    }
+    document.addEventListener('DOMContentLoaded', load);
+})();
+</script>
 @endsection
 RXGUARDVIEW
 
-# ---------- 1c4. Daemon Guard (root): Anti DDoS V1/V2, Anti Kill, monitor IP & SSH ----------
-echo "🛡️ Memasang layanan Guard (Anti DDoS / Anti Kill)..."
+# ---------- 1c4. Daemon Guard (root): CAPTCHA, Layer 7, Layer 4, Anti Proxy, Anti Kill SSH, monitor ----------
+echo "🛡️ Memasang layanan Guard (CAPTCHA + monitor)..."
+
+# bersihkan sisa Anti Kill versi lama
+if compgen -G "/etc/systemd/system/*.service.d/rexzzy-antikill.conf" >/dev/null; then
+    rm -f /etc/systemd/system/*.service.d/rexzzy-antikill.conf
+    systemctl daemon-reload || true
+fi
 
 GUARD_OK=1
 
@@ -2871,7 +3128,7 @@ chown root:root "$GUARD_DIR"
 chmod 755 "$GUARD_DIR"
 
 if [[ ! -f "$GUARD_DIR/config.json" ]]; then
-    printf '{"v1":false,"v2":false,"antikill":false,"proxy":false,"captcha":false,"whitelist":[],"node_ips":[]}' > "$GUARD_DIR/config.json"
+    printf '{"proxy":false,"captcha":false,"whitelist":[],"node_ips":[]}' > "$GUARD_DIR/config.json"
 fi
 if [[ ! -f "$GUARD_DIR/queue.txt" ]]; then
     : > "$GUARD_DIR/queue.txt"
@@ -2880,7 +3137,6 @@ chown "$OWNER" "$GUARD_DIR/config.json" "$GUARD_DIR/queue.txt"
 chmod 664 "$GUARD_DIR/config.json" "$GUARD_DIR/queue.txt"
 
 # captcha.sh dipasang/dilepas oleh Guard (root) saat tombol CAPTCHA diaktifkan / dinonaktifkan
-CAPTCHA_DIR="/usr/local/share/rexzzy-guard"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
 mkdir -p "$CAPTCHA_DIR"
 chown root:root "$CAPTCHA_DIR"
@@ -2894,19 +3150,1764 @@ else
     echo "PERINGATAN: captcha.sh tidak ditemukan di folder pr17.sh. Tombol CAPTCHA belum bisa dipakai."
     echo "            Taruh captcha.sh satu folder dengan pr17.sh lalu jalankan ulang pr17.sh."
 fi
+# ---------- modul proteksi (isi script asli, dipasang/dilepas lewat tombol di panel) ----------
+
+# ===== Layer 7.sh =====
+cat > "$CAPTCHA_DIR/layer7.sh" <<'RXMOD_LAYER7'
+#!/usr/bin/env bash
+# LAYER 7 ANTI DDoS (HTTP/HTTPS) v2 - nginx + fail2ban untuk panel Pterodactyl
+# Pakai: bash "Layer 7.sh" [install|uninstall|status]
+# Perubahan nginx diuji dengan nginx -t dan dikembalikan otomatis jika gagal.
+set -Eeuo pipefail
+
+# ---------- pengaturan ----------
+WHITELIST="${WHITELIST:-114.10.134.224 68.183.228.145 168.144.129.131}"  # IP Wings/admin: tidak dibatasi & tidak di-ban
+BEHIND_CLOUDFLARE="${BEHIND_CLOUDFLARE:-0}"   # 1 = panel di belakang Cloudflare (ambil IP asli dari CF-Connecting-IP)
+CF_ORIGIN_LOCK="${CF_ORIGIN_LOCK:-0}"         # 1 = (butuh BEHIND_CLOUDFLARE=1) tolak akses langsung ke IP server selain Cloudflare/whitelist
+RATE_GENERAL="${RATE_GENERAL:-20}"            # request/detik per IP (semua URL)
+BURST_GENERAL="${BURST_GENERAL:-100}"
+RATE_LOGIN="${RATE_LOGIN:-30}"                # request/menit per IP ke /auth/
+RATE_API="${RATE_API:-20}"                    # request/detik per IP ke /api/ (selain /api/remote)
+RATE_REMOTE="${RATE_REMOTE:-100}"             # request/detik per IP ke /api/remote (Wings)
+CONN_PER_IP="${CONN_PER_IP:-50}"              # koneksi/stream bersamaan per IP
+HARDEN_SYSCTL="${HARDEN_SYSCTL:-1}"           # 1 = aktifkan SYN cookies dkk (anti SYN flood)
+
+[[ "$EUID" -eq 0 ]] || { echo "Jalankan sebagai root."; exit 1; }
+command -v nginx >/dev/null || { echo "ERROR: nginx belum terpasang."; exit 1; }
+command -v python3 >/dev/null || { echo "ERROR: python3 belum terpasang."; exit 1; }
+
+for v in RATE_GENERAL BURST_GENERAL RATE_LOGIN RATE_API RATE_REMOTE CONN_PER_IP; do
+    [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: $v harus berupa angka > 0 (nilai: ${!v})."; exit 2; }
+done
+
+ACTION="${1:-install}"
+case "$ACTION" in
+    status)
+        echo "== Limit nginx terakhir =="
+        grep -hE "limiting (requests|connections)" /var/log/nginx/*error.log 2>/dev/null | tail -n 20 || true
+        for j in layer7-limit layer7-bad recidive; do
+            echo "== fail2ban: $j =="; fail2ban-client status "$j" 2>/dev/null || echo "(tidak aktif)"
+        done
+        exit 0 ;;
+    install|uninstall) ;;
+    *) echo "Pakai: $0 [install|uninstall|status]"; exit 2 ;;
+esac
+
+export ACTION WHITELIST BEHIND_CLOUDFLARE CF_ORIGIN_LOCK RATE_GENERAL BURST_GENERAL RATE_LOGIN RATE_API RATE_REMOTE CONN_PER_IP
+export NGINX_DIR="${NGINX_DIR:-/etc/nginx}" SITE_MATCH="${SITE_MATCH:-pterodactyl/public}"
+
+python3 - <<'PY'
+import glob, ipaddress, os, re, subprocess, sys, time, urllib.request
+
+E = os.environ
+root = E["NGINX_DIR"]
+conf = root + "/conf.d/layer7-guard.conf"
+snippet = root + "/layer7-guard.snippet"
+include = "include %s;" % snippet
+old_conf = root + "/conf.d/http2-rapid-reset.conf"
+
+# peringatan versi nginx (HTTP/2 Rapid Reset diperbaiki di 1.25.3, CONTINUATION flood di 1.25.5)
+try:
+    ver = subprocess.run(["nginx", "-v"], capture_output=True, text=True).stderr
+    m = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", ver)
+    if m and tuple(int(x) for x in m.groups()) < (1, 25, 5):
+        print("PERINGATAN: nginx %s.%s.%s rentan celah HTTP/2 (Rapid Reset/CONTINUATION). Update ke >= 1.25.5." % m.groups())
+except Exception:
+    pass
+
+sites = set()
+for p in glob.glob(root + "/sites-enabled/*") + glob.glob(root + "/conf.d/*.conf"):
+    r = os.path.realpath(p)
+    if r in (conf, old_conf) or not os.path.isfile(r):
+        continue
+    t = open(r, errors="ignore").read()
+    if E["SITE_MATCH"] in t or include in t:
+        sites.add(r)
+if not sites:
+    sys.exit("ERROR: konfigurasi nginx panel tidak ditemukan (atur SITE_MATCH).")
+
+# semua file yang akan disentuh dicadangkan dulu
+everything = set(sites)
+for p in glob.glob(root + "/**/*.conf", recursive=True) + glob.glob(root + "/sites-available/*"):
+    if os.path.isfile(p):
+        everything.add(os.path.realpath(p))
+everything.update([conf, snippet, old_conf])
+before = {p: (open(p, errors="surrogateescape").read() if os.path.isfile(p) else None) for p in everything}
+
+def write(p, t):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", errors="surrogateescape") as f:
+        f.write(t)
+
+def restore():
+    for p, t in before.items():
+        if t is None:
+            if os.path.exists(p):
+                os.remove(p)
+        else:
+            write(p, t)
+
+backup = "/root/layer7-backup-%d" % time.time() if root == "/etc/nginx" else root + "/.backup"
+os.makedirs(backup, mode=0o700, exist_ok=True)
+os.chmod(backup, 0o700)
+for p, t in before.items():
+    if t is not None:
+        with open(os.path.join(backup, p.strip("/").replace("/", "_")), "w", errors="surrogateescape") as f:
+            f.write(t)
+
+def cf_networks():
+    nets = []
+    for v in ("v4", "v6"):
+        req = urllib.request.Request("https://www.cloudflare.com/ips-" + v, headers={"User-Agent": "layer7"})
+        for net in urllib.request.urlopen(req, timeout=15).read().decode().split():
+            nets.append(str(ipaddress.ip_network(net)))
+    if len(nets) < 10:
+        raise RuntimeError("daftar IP Cloudflare tidak lengkap")
+    return nets
+
+def build():
+    # 1. batalkan sisipan sed dari script lama (membatasi upload panel jadi 1 MB)
+    OLD = ["http2_max_concurrent_streams 32;", "limit_req zone=http2_limit burst=40 nodelay;", "limit_conn http2_conn 20;",
+           "keepalive_timeout 15s;", "client_header_timeout 10s;", "client_body_timeout 10s;", "send_timeout 10s;",
+           "client_max_body_size 1M;", "large_client_header_buffers 4 8k;"]
+    if os.path.exists(old_conf):
+        for p, t in before.items():
+            if t is None or p == old_conf or "limit_req zone=http2_limit" not in t:
+                continue
+            lines = [l for l in t.split("\n") if l.strip() not in OLD]
+            new = "\n".join(lines)
+            if p in sites and "client_max_body_size" not in new:
+                new = re.sub(r"(?m)^([ \t]*root[ \t][^\n]*pterodactyl/public;)", r"\1\n    client_max_body_size 100m;", new)
+            write(p, new)
+        os.remove(old_conf)
+        print("Pengaturan nginx dari script lama dibersihkan.")
+
+    # 2. lepas pemasangan sebelumnya (agar aman dijalankan berulang)
+    for p in sites:
+        t = open(p, errors="surrogateescape").read()
+        write(p, re.sub(r"(?m)^[ \t]*%s[ \t]*\n" % re.escape(include), "", t))
+    for p in (conf, snippet):
+        if os.path.exists(p):
+            os.remove(p)
+
+    if E["ACTION"] != "install":
+        return
+
+    # whitelist: normalisasi + buang duplikat (duplikat membuat geo{} error)
+    white = []
+    for ip in E["WHITELIST"].split():
+        n = str(ipaddress.ip_network(ip, strict=False))
+        if n not in white and n not in ("127.0.0.1/32", "::1/128"):
+            white.append(n)
+
+    cf = E["BEHIND_CLOUDFLARE"] == "1"
+    lock = cf and E["CF_ORIGIN_LOCK"] == "1"
+    nets = cf_networks() if cf else []
+    out = ["# dibuat oleh Layer 7.sh"]
+
+    if cf:
+        others = "".join(open(p, errors="ignore").read() for p in everything if os.path.isfile(p))
+        if "real_ip_header" in others:
+            print("real_ip sudah diatur di nginx, tidak ditambahkan lagi.")
+        else:
+            out += ["set_real_ip_from %s;" % n for n in nets]
+            out.append("real_ip_header CF-Connecting-IP;")
+
+    out.append("geo $l7_white {\n    default 0;\n    127.0.0.1/32 1;\n    ::1/128 1;\n%s}" % "".join("    %s 1;\n" % i for i in white))
+    if lock:
+        # hanya Cloudflare + whitelist yang boleh menyentuh origin (cegah bypass langsung ke IP server)
+        out.append("geo $realip_remote_addr $l7_origin_ok {\n    default 0;\n    127.0.0.1/32 1;\n    ::1/128 1;\n%s}"
+                   % "".join("    %s 1;\n" % i for i in white + nets))
+
+    out.append("""# IPv6: kelompokkan per /64 supaya penyerang tidak bisa berganti alamat untuk lolos dari limit
+map $remote_addr $l7_ip {
+    default $remote_addr;
+    "~^(?<l7_p1>[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}):" $l7_p1;
+    "~^(?<l7_p2>[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,2})::" "${l7_p2}::";
+}
+map $l7_white $l7_key { 0 $l7_ip; 1 ""; }
+# /api/remote dipakai Wings: zona sendiri dengan batas longgar (bukan bebas total)
+map $uri $l7_general { default $l7_key; "~^/api/remote(/|$)" ""; }
+map $uri $l7_remote { default ""; "~^/api/remote(/|$)" $l7_key; }
+map $uri $l7_login { default ""; "~^/auth(/|$)" $l7_key; }
+map $uri $l7_api { default ""; "~^/api/remote(/|$)" ""; "~^/api(/|$)" $l7_key; }
+map $request_method $l7_bad_method { default 1; ~^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$ 0; }
+map $http_user_agent $l7_bad_ua {
+    default 0;
+    ~*(sqlmap|nikto|nmap|masscan|zgrab|nuclei|dirbuster|gobuster|ffuf|wpscan|acunetix|nessus|openvas|slowhttptest|slowloris|goldeneye|mhddos|hulk|apachebench|siege|bombardier|httperf|torshammer|pyloris|wrk/) 1;
+}
+# $uri = path saja (tanpa query), jadi nama file di File Manager panel tidak ikut terkena
+map $uri $l7_bad_path {
+    default 0;
+    ~*/\\.(env|git|svn|hg|aws|ssh|ds_store)(/|$) 1;
+    ~*/(wp-login\\.php|wp-admin|wp-content|wp-includes|xmlrpc\\.php|phpmyadmin|phpunit|eval-stdin\\.php|cgi-bin|boaform|HNAP1|actuator)(/|$) 1;
+}
+map "$l7_bad_method$l7_bad_ua$l7_bad_path" $l7_bad_flag { "000" 0; default 1; }
+# permintaan scanner/bot: dibatasi sangat ketat, kelebihannya tercatat di error.log -> fail2ban ban 24 jam
+map $l7_bad_flag $l7_bad_key { 0 ""; default $l7_key; }""")
+
+    out.append("limit_req_zone $l7_general zone=l7_general:32m rate=%dr/s;" % int(E["RATE_GENERAL"]))
+    out.append("limit_req_zone $l7_login zone=l7_login:10m rate=%dr/m;" % int(E["RATE_LOGIN"]))
+    out.append("limit_req_zone $l7_api zone=l7_api:16m rate=%dr/s;" % int(E["RATE_API"]))
+    out.append("limit_req_zone $l7_remote zone=l7_remote:10m rate=%dr/s;" % int(E["RATE_REMOTE"]))
+    out.append("limit_req_zone $l7_bad_key zone=l7_bad:10m rate=1r/m;")
+    out.append("limit_conn_zone $l7_general zone=l7_conn:16m;")
+    write(conf, "\n".join(out) + "\n")
+
+    snip = []
+    if lock:
+        snip.append("if ($l7_origin_ok = 0) { return 444; }")
+    snip += [
+        "limit_req zone=l7_general burst=%d nodelay;" % int(E["BURST_GENERAL"]),
+        "limit_req zone=l7_login burst=20 nodelay;",
+        "limit_req zone=l7_api burst=60 nodelay;",
+        "limit_req zone=l7_remote burst=200 nodelay;",
+        "limit_conn l7_conn %d;" % int(E["CONN_PER_IP"]),
+        "limit_req_status 429;",
+        "limit_conn_status 429;",
+        "client_header_timeout 10s;",      # slowloris (header)
+        "client_body_timeout 20s;",        # slow POST (body)
+        "send_timeout 30s;",               # slow read
+        "keepalive_timeout 20s;",
+        "keepalive_requests 500;",         # batasi penyalahgunaan HTTP/2 (rapid reset)
+        "http2_max_concurrent_streams 64;",
+        "reset_timedout_connection on;",
+        "server_tokens off;",
+        "if ($l7_bad_flag) { return 418; }",
+        "error_page 418 = @l7_bad;",
+        "location @l7_bad { root /var/empty; limit_req zone=l7_bad burst=4 nodelay; }",
+    ]
+    # buang directive yang sudah ada di file panel agar tidak "duplicate"
+    used = "".join(open(p, errors="ignore").read() for p in sites)
+    keep = ("limit_req zone", "limit_conn l7", "if ", "error_page", "location ")
+    snip = [l for l in snip if l.startswith(keep)
+            or not re.search(r"(?m)^[ \t]*%s[ \t]" % re.escape(l.split()[0]), used)]
+    write(snippet, "\n".join(snip) + "\n")
+
+    for p in sites:
+        t = open(p, errors="surrogateescape").read()
+        t, n = re.subn(r"(?m)^([ \t]*server[ \t]*\{)[ \t]*(#[^\n]*)?$", lambda m: m.group(1) + "\n    " + include, t)
+        if not n:
+            raise RuntimeError("blok server tidak ditemukan di " + p)
+        write(p, t)
+
+try:
+    build()
+    test = subprocess.run(["nginx", "-t"], capture_output=True, text=True)
+    if test.returncode != 0:
+        raise RuntimeError("nginx -t gagal:\n" + test.stderr)
+    rl = subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, text=True)
+    if rl.returncode != 0:
+        raise RuntimeError("reload nginx gagal:\n" + rl.stderr)
+except BaseException as e:
+    restore()
+    subprocess.run(["nginx", "-t"], capture_output=True)
+    sys.exit("ERROR: %s\nSemua file nginx dikembalikan ke kondisi semula. Backup: %s" % (e, backup))
+print("nginx OK. Backup: " + backup)
+PY
+
+# ---------- fail2ban ----------
+F2B_ROOT="${F2B_DIR:-/etc/fail2ban}"
+JAIL="$F2B_ROOT/jail.d/layer7.conf"
+FILTER="$F2B_ROOT/filter.d/layer7-limit.conf"
+
+if [[ "$ACTION" == uninstall || "$BEHIND_CLOUDFLARE" == 1 ]]; then
+    # di belakang Cloudflare, ban lewat iptables tidak berpengaruh (koneksi datang dari IP Cloudflare)
+    rm -f "$JAIL" "$FILTER"
+    command -v fail2ban-client >/dev/null && systemctl restart fail2ban 2>/dev/null || true
+else
+    command -v fail2ban-client >/dev/null || apt-get install -y fail2ban || true
+    if command -v fail2ban-client >/dev/null; then
+        mkdir -p "$(dirname "$JAIL")" "$(dirname "$FILTER")"
+        # filter sendiri: menangkap limit_req DAN limit_conn untuk zona l7_*
+        cat > "$FILTER" <<'F2BF'
+[Definition]
+failregex = ^\s*\[[a-z]+\] \d+#\d+: \*\d+ limiting (?:requests|connections)(?:, excess: [\d.]+)? by zone "(?:%(zones)s)", client: <HOST>,
+ignoreregex =
+zones = l7_[a-z]+
+F2BF
+        cat > "$JAIL" <<F2B
+[layer7-limit]
+enabled = true
+filter = layer7-limit[zones="l7_general|l7_login|l7_api|l7_remote|l7_conn"]
+backend = auto
+port = http,https
+logpath = /var/log/nginx/*error.log
+maxretry = 100
+findtime = 60
+bantime = 3600
+ignoreip = 127.0.0.1/8 ::1 $WHITELIST
+
+[layer7-bad]
+enabled = true
+filter = layer7-limit[zones="l7_bad"]
+backend = auto
+port = http,https
+logpath = /var/log/nginx/*error.log
+maxretry = 3
+findtime = 600
+bantime = 86400
+ignoreip = 127.0.0.1/8 ::1 $WHITELIST
+F2B
+        if [[ -f /var/log/fail2ban.log ]]; then
+            # pelanggar berulang diban 1 minggu di semua port
+            cat >> "$JAIL" <<F2B
+
+[recidive]
+enabled = true
+backend = auto
+logpath = /var/log/fail2ban.log
+banaction = %(banaction_allports)s
+maxretry = 3
+findtime = 1d
+bantime = 1w
+ignoreip = 127.0.0.1/8 ::1 $WHITELIST
+F2B
+        fi
+        if fail2ban-client -t >/dev/null 2>&1; then
+            systemctl enable fail2ban >/dev/null 2>&1 || true
+            systemctl restart fail2ban || echo "PERINGATAN: fail2ban gagal start (cek: journalctl -u fail2ban)."
+        else
+            rm -f "$JAIL" "$FILTER"
+            echo "PERINGATAN: konfigurasi fail2ban tidak valid, jail Layer 7 dibatalkan (rate limit nginx tetap aktif)."
+        fi
+    else
+        echo "PERINGATAN: fail2ban tidak terpasang, IP tidak di-ban otomatis (rate limit tetap aktif)."
+    fi
+fi
+
+# ---------- kernel: anti SYN flood ----------
+SYSCTL_FILE="${SYSCTL_DIR:-/etc/sysctl.d}/99-layer7.conf"
+if [[ "$ACTION" == install && "$HARDEN_SYSCTL" == 1 ]]; then
+    mkdir -p "$(dirname "$SYSCTL_FILE")"
+    cat > "$SYSCTL_FILE" <<'SYS'
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_max_syn_backlog = 4096
+net.ipv4.tcp_synack_retries = 3
+SYS
+    sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || echo "PERINGATAN: sysctl tidak bisa diterapkan (mungkin container/VPS terbatas), dilewati."
+else
+    rm -f "$SYSCTL_FILE"
+fi
+echo "Selesai: Layer 7 $ACTION."
+RXMOD_LAYER7
+chown root:root "$CAPTCHA_DIR/layer7.sh"
+chmod 755 "$CAPTCHA_DIR/layer7.sh"
+
+# ===== Layer 4.sh =====
+cat > "$CAPTCHA_DIR/layer4.sh" <<'RXMOD_LAYER4'
+#!/usr/bin/env bash
+# LAYER 3/4 ANTI DDoS + ANTI BOTNET (TCP, UDP, ICMP) - VPS Pterodactyl panel / Wings
+# Pakai: bash "Layer 4.sh" [install|apply|stop|status|update|banned|unban IP]
+# Tidak mengubah policy INPUT, tidak menutup port, tidak membatasi bandwidth, tidak me-restart Docker.
+# Auto-ban hanya memblok koneksi BARU dari IP pelanggar selama BAN_TIME detik. Sesi yang sudah
+# berjalan (ESTABLISHED), IP whitelist, dan IP Cloudflare (80/443) tidak pernah kena ban.
+set -Eeuo pipefail
+
+CONF=/etc/layer4.conf
+SELF=/usr/local/sbin/layer4-guard
+UNIT=/etc/systemd/system/layer4-guard.service
+UPD_UNIT=/etc/systemd/system/layer4-update.service
+UPD_TIMER=/etc/systemd/system/layer4-update.timer
+SYSCTL=/etc/sysctl.d/99-layer4.conf
+BLCACHE=/etc/layer4-blocklist.txt
+CHAIN=L4_GUARD
+ALL_CHAINS="L4_GUARD L4_BAN L4_V_SYN L4_V_UDP L4_V_FLG L4_OUT L4_SPOOF L4_OUTH"
+SETS_OK=0
+
+# ---------- pengaturan (bisa diubah di /etc/layer4.conf) ----------
+WHITELIST="114.10.134.224 68.183.228.145 168.144.129.131"   # IPv4/CIDR, pisah spasi
+WHITELIST6=""
+BEHIND_CLOUDFLARE=0     # 1 = IP Cloudflare tidak dibatasi di port 80/443
+SSH_PORTS=""            # kosong = deteksi otomatis
+SYN_RATE=100            # SYN baru per detik per IP
+SYN_BURST=200
+CONN_LIMIT=200          # koneksi TCP bersamaan per IP
+UDP_PPS=3000            # paket UDP per detik per IP (game server butuh tinggi)
+UDP_NEW=100             # flow UDP baru per detik per IP
+ICMP_RATE=10            # ping per detik per IP
+SSH_NEW_PER_MIN=10      # koneksi SSH baru per menit per IP
+RST_RATE=200            # paket RST per detik per IP
+MIN_MSS=256             # SYN dengan MSS lebih kecil dianggap palsu
+BRUTE_PORTS="2022"      # port login lain yang dijaga dari brute force (SFTP Wings)
+BRUTE_NEW_PER_MIN=30    # koneksi baru per menit per IP untuk BRUTE_PORTS
+HONEYPOT_PORTS=""       # contoh "23 2323": IP yang menyentuh port ini langsung di-ban (isi hanya port yang TIDAK dipakai)
+AUTO_BAN=1              # 1 = ban sementara IP yang flood terus-menerus
+BAN_TIME=600            # lama ban (detik)
+BAN_UDP=1               # 1 = flood UDP ikut memicu ban
+FLAG_BAN_RATE=30        # paket flag TCP aneh per detik sebelum di-ban
+BLOCKLIST=1             # 1 = blok IP botnet C2 / netblock jahat (Spamhaus DROP, Feodo Tracker)
+BLOCKLIST_URLS="https://www.spamhaus.org/drop/drop.txt https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt"
+OUT_GUARD=1             # 1 = cegah kontainer/server dipakai menyerang keluar (botnet keluar)
+CONTAINER_IFACES=""     # kosong = deteksi otomatis (docker0, pterodactyl0, br-*)
+OUT_WHITELIST=""        # IP kontainer yang bebas batas keluar (mis. proxy/scraper)
+BLOCK_SMTP_OUT=1        # 1 = blok kontainer kirim email langsung via port 25 (spam bot)
+OUT_SYN_RATE=300        # SYN keluar per detik per kontainer
+OUT_SYN_BURST=600
+OUT_CONN_LIMIT=3000     # koneksi TCP keluar bersamaan per kontainer
+OUT_UDP_PPS=30000       # paket UDP keluar per detik per kontainer
+OUT_UDP_NEW=1000        # paket UDP keluar tanpa balasan per detik per kontainer
+OUT_ICMP_RATE=20        # ping keluar per detik per kontainer
+HL_MAX=100000           # jumlah IP maksimum yang dilacak tiap aturan rate-limit
+AMP_PORTS_A="7,13,17,19,37,53,69,111,123,137,138,161,389,520,1900"
+AMP_PORTS_B="3283,3702,5353,5683,10001,11211,27960"
+CONF_KEYS="WHITELIST WHITELIST6 BEHIND_CLOUDFLARE SSH_PORTS SYN_RATE SYN_BURST CONN_LIMIT UDP_PPS UDP_NEW ICMP_RATE SSH_NEW_PER_MIN RST_RATE MIN_MSS BRUTE_PORTS BRUTE_NEW_PER_MIN HONEYPOT_PORTS AUTO_BAN BAN_TIME BAN_UDP FLAG_BAN_RATE BLOCKLIST BLOCKLIST_URLS OUT_GUARD CONTAINER_IFACES OUT_WHITELIST BLOCK_SMTP_OUT OUT_SYN_RATE OUT_SYN_BURST OUT_CONN_LIMIT OUT_UDP_PPS OUT_UDP_NEW OUT_ICMP_RATE HL_MAX"
+if [[ -f "$CONF" ]]; then . "$CONF"; fi
+HL="--hashlimit-mode srcip --hashlimit-htable-max $HL_MAX"
+
+[[ "$EUID" -eq 0 ]] || { echo "Jalankan sebagai root."; exit 1; }
+
+interfaces() { { ip -4 route show default; ip -6 route show default; } 2>/dev/null | grep -oP ' dev \K\S+' | sort -u; }
+
+# jembatan Docker/Pterodactyl tempat kontainer berada
+bridges() {
+    if [[ -n "$CONTAINER_IFACES" ]]; then echo "$CONTAINER_IFACES"; return 0; fi
+    ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | sed 's/@.*//' | grep -E '^(docker0|pterodactyl0|br-[0-9a-f]+)$' | sort -u || true
+    return 0
+}
+
+# subnet global pada sebuah jembatan: subnets <4|6> <bridge>
+subnets() {
+    local f=-4
+    if [[ "$1" == 6 ]]; then f=-6; fi
+    ip -o "$f" addr show dev "$2" scope global 2>/dev/null | awk '{print $4}' || true
+    return 0
+}
+
+# pick <4|6> item... : cetak item yang sesuai keluarga IP
+pick() {
+    local v="$1" x; shift
+    for x in "$@"; do
+        if [[ "$x" == *:* ]]; then
+            if [[ "$v" == 6 ]]; then echo "$x"; fi
+        else
+            if [[ "$v" == 4 ]]; then echo "$x"; fi
+        fi
+    done
+    return 0
+}
+
+ssh_ports() {
+    if [[ -n "$SSH_PORTS" ]]; then echo "$SSH_PORTS"; return; fi
+    local p
+    p="$( (sshd -T 2>/dev/null || true) | awk '$1=="port"{print $2}' | sort -u | tr '\n' ' ')"
+    echo "${p:-22}"
+}
+
+# viol <v> <NAMA> <laju> <burst> <ban 0|1> : chain pelanggar. Hanya yang melanggar jauh di atas
+# batas (terus-menerus) yang di-ban; pelanggaran biasa hanya di-drop paketnya.
+viol() {
+    local v="$1" n="$2" r="$3" b="$4" ban="$5"
+    if [[ "$ban" == 1 && "$AUTO_BAN" == 1 && "$SETS_OK" == 1 ]]; then
+        echo "-A L4_V_$n -m hashlimit --hashlimit-name l4_v${n,,}$v $HL --hashlimit-above ${r}/second --hashlimit-burst $b -j L4_BAN"
+    fi
+    echo "-A L4_V_$n -j DROP"
+}
+
+# outrules <4|6> : anti botnet keluar (kontainer/host dipakai menyerang atau menghubungi C2)
+outrules() {
+    local v="$1" ip b s found omask=32 list="$WHITELIST"
+    if [[ "$v" == 6 ]]; then omask=128; list="$WHITELIST6"; fi
+    for ip in $list; do
+        echo "-A L4_OUT -d $ip -j RETURN"
+        echo "-A L4_OUTH -d $ip -j RETURN"
+    done
+    for ip in $(pick "$v" $OUT_WHITELIST); do echo "-A L4_OUT -s $ip -j RETURN"; done
+
+    # anti spoof: kontainer hanya boleh mengirim dengan IP miliknya (blok serangan reflection/amplification)
+    echo "-A L4_OUT -j L4_SPOOF"
+    for b in $(bridges); do
+        found=0
+        for s in $(subnets "$v" "$b"); do
+            echo "-A L4_SPOOF -i $b -s $s -j RETURN"
+            found=1
+        done
+        if [[ $found == 1 ]]; then echo "-A L4_SPOOF -i $b -j DROP"; fi
+    done
+
+    # jangan hubungi server C2 botnet yang sudah diketahui
+    if [[ "$v" == 4 && "$SETS_OK" == 1 && "$BLOCKLIST" == 1 ]]; then
+        echo "-A L4_OUT -m set --match-set l4_bl dst -j DROP"
+        echo "-A L4_OUTH -m set --match-set l4_bl dst -j DROP"
+    fi
+    if [[ "$BLOCK_SMTP_OUT" == 1 ]]; then echo "-A L4_OUT -p tcp --dport 25 -j DROP"; fi
+
+    # batas flood keluar per kontainer (hanya paket berlebih yang di-drop, tidak ada ban)
+    if [[ "$v" == 4 ]]; then
+        echo "-A L4_OUT -p icmp --icmp-type echo-request -m hashlimit --hashlimit-name l4_oping4 $HL --hashlimit-above ${OUT_ICMP_RATE}/second --hashlimit-burst $((OUT_ICMP_RATE * 2)) -j DROP"
+    else
+        echo "-A L4_OUT -p ipv6-icmp --icmpv6-type echo-request -m hashlimit --hashlimit-name l4_oping6 $HL --hashlimit-above ${OUT_ICMP_RATE}/second --hashlimit-burst $((OUT_ICMP_RATE * 2)) -j DROP"
+    fi
+    echo "-A L4_OUT -p udp -m hashlimit --hashlimit-name l4_oudp$v $HL --hashlimit-above ${OUT_UDP_PPS}/second --hashlimit-burst $((OUT_UDP_PPS * 2)) -j DROP"
+    echo "-A L4_OUT -p udp -m conntrack --ctstate NEW -m hashlimit --hashlimit-name l4_oudpn$v $HL --hashlimit-above ${OUT_UDP_NEW}/second --hashlimit-burst $((OUT_UDP_NEW * 2)) -j DROP"
+    echo "-A L4_OUT -p tcp --syn -m hashlimit --hashlimit-name l4_osyn$v $HL --hashlimit-above ${OUT_SYN_RATE}/second --hashlimit-burst ${OUT_SYN_BURST} -j DROP"
+    echo "-A L4_OUT -p tcp --syn -m connlimit --connlimit-above ${OUT_CONN_LIMIT} --connlimit-mask $omask --connlimit-saddr -j DROP"
+    return 0
+}
+
+# rules <4|6> : cetak aturan untuk iptables-restore
+rules() {
+    local v="$1" C="$CHAIN" ip p t mask=32 list="$WHITELIST" sfx="" ban=0
+    if [[ "$v" == 6 ]]; then mask=64; list="$WHITELIST6"; sfx=6; fi
+    if [[ "$AUTO_BAN" == 1 && "$SETS_OK" == 1 ]]; then ban=1; fi
+    echo "*mangle"
+    for p in $ALL_CHAINS; do echo ":$p - [0:0]"; done
+
+    # --- chain ban + chain pelanggar ---
+    if [[ $ban == 1 ]]; then
+        echo "-A L4_BAN -j SET --add-set l4_ban$sfx src --exist --timeout $BAN_TIME"
+    fi
+    echo "-A L4_BAN -j DROP"
+    viol "$v" SYN "$SYN_RATE" "$SYN_BURST" 1
+    viol "$v" UDP "$UDP_PPS" "$((UDP_PPS * 2))" "$BAN_UDP"
+    viol "$v" FLG "$FLAG_BAN_RATE" "$((FLAG_BAN_RATE * 2))" 1
+
+    # --- whitelist: tidak pernah disentuh ---
+    for ip in $list; do echo "-A $C -s $ip -j RETURN"; done
+
+    # --- IPv6: neighbor discovery wajib lewat ---
+    if [[ "$v" == 6 ]]; then
+        for t in 133 134 135 136 137; do
+            echo "-A $C -p ipv6-icmp --icmpv6-type $t -m hl --hl-eq 255 -j RETURN"
+        done
+    fi
+
+    # --- Cloudflare: banyak pengunjung berbagi sedikit IP, tidak boleh dibatasi/di-ban ---
+    if [[ "$BEHIND_CLOUDFLARE" == 1 && -s "/etc/layer4-cf$v.txt" ]]; then
+        while read -r ip; do
+            if [[ "$ip" =~ ^[0-9a-fA-F:.]+/[0-9]+$ ]]; then
+                echo "-A $C -s $ip -p tcp -m multiport --dports 80,443 -j RETURN"
+            fi
+        done < "/etc/layer4-cf$v.txt"
+    fi
+
+    # --- anti botnet masuk: daftar C2/netblock jahat dan IP yang sedang di-ban (hanya flow baru) ---
+    if [[ "$SETS_OK" == 1 ]]; then
+        if [[ "$v" == 4 && "$BLOCKLIST" == 1 ]]; then
+            echo "-A $C -m set --match-set l4_bl src -j DROP"
+        fi
+        if [[ $ban == 1 ]]; then
+            echo "-A $C -m set --match-set l4_ban$sfx src -m conntrack --ctstate NEW -j DROP"
+        fi
+    fi
+
+    # --- sumber palsu (bogon) ---
+    if [[ "$v" == 4 ]]; then
+        for ip in 0.0.0.0/8 127.0.0.0/8 224.0.0.0/4 240.0.0.0/4; do
+            for p in tcp udp icmp; do
+                echo "-A $C -s $ip -p $p -j DROP"
+            done
+        done
+    fi
+
+    # --- paket rusak / scan flag aneh (tidak pernah dikirim klien normal) ---
+    for p in "ALL NONE" "ALL ALL" "ALL FIN,PSH,URG" "ALL SYN,RST,ACK,FIN,URG" "SYN,FIN SYN,FIN" \
+             "SYN,RST SYN,RST" "FIN,RST FIN,RST" "FIN,ACK FIN" "ACK,URG URG" "ACK,PSH PSH"; do
+        echo "-A $C -p tcp --tcp-flags $p -j L4_V_FLG"
+    done
+    echo "-A $C -m conntrack --ctstate INVALID -j DROP"
+    echo "-A $C -p tcp --sport 0 -j DROP"
+    echo "-A $C -p tcp --dport 0 -j DROP"
+    echo "-A $C -p udp --dport 0 -j DROP"
+    echo "-A $C -p tcp ! --syn -m conntrack --ctstate NEW -j DROP"
+    echo "-A $C -p tcp --syn -m conntrack --ctstate NEW -m tcpmss ! --mss ${MIN_MSS}:65535 -j DROP"
+
+    # --- ICMP flood (limit per IP, bukan global, supaya PMTUD sah tidak ikut terblok) ---
+    if [[ "$v" == 4 ]]; then
+        echo "-A $C -p icmp --icmp-type echo-request -m hashlimit --hashlimit-name l4_ping4 $HL --hashlimit-upto ${ICMP_RATE}/second --hashlimit-burst $((ICMP_RATE * 2)) -j RETURN"
+        for t in 0 3 11 12; do
+            echo "-A $C -p icmp --icmp-type $t -m hashlimit --hashlimit-name l4_ic${t}_4 $HL --hashlimit-upto 100/second --hashlimit-burst 200 -j RETURN"
+        done
+        echo "-A $C -p icmp -j DROP"
+    else
+        echo "-A $C -p ipv6-icmp --icmpv6-type echo-request -m hashlimit --hashlimit-name l4_ping6 $HL --hashlimit-above ${ICMP_RATE}/second --hashlimit-burst $((ICMP_RATE * 2)) -j DROP"
+        echo "-A $C -p ipv6-icmp -m hashlimit --hashlimit-name l4_ic6 $HL --hashlimit-above 200/second --hashlimit-burst 400 -j DROP"
+    fi
+
+    # --- UDP amplification/reflection: balasan yang tidak pernah diminta ---
+    for p in "$AMP_PORTS_A" "$AMP_PORTS_B"; do
+        echo "-A $C -p udp -m conntrack --ctstate NEW -m multiport --sports $p -j DROP"
+    done
+    # --- UDP flood ---
+    echo "-A $C -p udp -m hashlimit --hashlimit-name l4_udp$v $HL --hashlimit-above ${UDP_PPS}/second --hashlimit-burst $((UDP_PPS * 2)) -j L4_V_UDP"
+    echo "-A $C -p udp -m conntrack --ctstate NEW -m hashlimit --hashlimit-name l4_udpn$v $HL --hashlimit-above ${UDP_NEW}/second --hashlimit-burst $((UDP_NEW * 2)) -j L4_V_UDP"
+
+    # --- RST flood, lalu lepaskan koneksi yang sudah berjalan ---
+    echo "-A $C -p tcp --tcp-flags RST RST -m hashlimit --hashlimit-name l4_rst$v $HL --hashlimit-above ${RST_RATE}/second --hashlimit-burst $((RST_RATE * 2)) -j DROP"
+    echo "-A $C -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+
+    # --- honeypot: scanner botnet yang menyentuh port yang tidak dipakai ---
+    if [[ $ban == 1 ]]; then
+        for p in $HONEYPOT_PORTS; do
+            echo "-A $C -p tcp --dport $p --syn -m conntrack --ctstate NEW -j L4_BAN"
+        done
+    fi
+
+    # --- brute force login ---
+    for p in $(ssh_ports); do
+        echo "-A $C -p tcp --dport $p --syn -m hashlimit --hashlimit-name l4_ssh$v$p $HL --hashlimit-above ${SSH_NEW_PER_MIN}/minute --hashlimit-burst ${SSH_NEW_PER_MIN} --hashlimit-htable-expire 120000 -j DROP"
+    done
+    for p in $BRUTE_PORTS; do
+        echo "-A $C -p tcp --dport $p --syn -m hashlimit --hashlimit-name l4_b${v}_$p $HL --hashlimit-above ${BRUTE_NEW_PER_MIN}/minute --hashlimit-burst ${BRUTE_NEW_PER_MIN} --hashlimit-htable-expire 120000 -j DROP"
+    done
+    # --- SYN flood, connection flood ---
+    echo "-A $C -p tcp --syn -m hashlimit --hashlimit-name l4_syn$v $HL --hashlimit-above ${SYN_RATE}/second --hashlimit-burst ${SYN_BURST} -j L4_V_SYN"
+    echo "-A $C -p tcp --syn -m connlimit --connlimit-above ${CONN_LIMIT} --connlimit-mask $mask --connlimit-saddr -j DROP"
+
+    # --- anti botnet keluar ---
+    if [[ "$OUT_GUARD" == 1 ]]; then outrules "$v"; fi
+    echo "COMMIT"
+}
+
+ipt_for() { if [[ "$1" == 6 ]]; then echo ip6tables; else echo iptables; fi; }
+
+load_rules() { rules "$1" | "$2-restore" -w --noflush; }
+
+# set ipset: ban sementara + daftar blokir botnet
+ensure_sets() {
+    command -v ipset >/dev/null 2>&1 || return 1
+    ipset create -exist l4_ban hash:ip family inet timeout 600 maxelem 262144 2>/dev/null || return 1
+    ipset create -exist l4_ban6 hash:ip family inet6 timeout 600 maxelem 262144 2>/dev/null || true
+    ipset create -exist l4_bl hash:net family inet maxelem 262144 2>/dev/null || return 1
+    return 0
+}
+
+load_blocklist() {
+    [[ -s "$BLCACHE" ]] || return 0
+    ipset create -exist l4_bl_new hash:net family inet maxelem 262144 2>/dev/null || return 0
+    ipset flush l4_bl_new
+    if sed 's/^/add l4_bl_new /' "$BLCACHE" | ipset -exist restore 2>/dev/null; then
+        ipset swap l4_bl_new l4_bl
+    else
+        echo "PERINGATAN: gagal memuat daftar blokir botnet."
+    fi
+    ipset destroy l4_bl_new 2>/dev/null || true
+    return 0
+}
+
+update_blocklist() {
+    [[ "$BLOCKLIST" == 1 ]] || return 0
+    if ! command -v ipset >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+        echo "PERINGATAN: ipset/curl belum terpasang, daftar blokir botnet dilewati."
+        return 0
+    fi
+    local tmp f url
+    tmp="$(mktemp)"
+    for url in $BLOCKLIST_URLS; do
+        f="$(mktemp)"
+        if curl -fsSL --max-time 30 "$url" -o "$f"; then
+            # hanya IPv4/CIDR valid, buang IP privat dan prefix terlalu besar
+            awk '
+            {
+                if (match($0, /^[ \t]*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?/)) {
+                    s = substr($0, RSTART, RLENGTH); gsub(/[ \t]/, "", s)
+                    split(s, a, "/"); split(a[1], o, ".")
+                    ok = 1
+                    for (i = 1; i <= 4; i++) if (o[i] + 0 > 255) ok = 0
+                    if (a[2] != "" && (a[2] + 0 > 32 || a[2] + 0 < 8)) ok = 0
+                    if (o[1] + 0 == 0 || o[1] + 0 == 10 || o[1] + 0 == 127 || o[1] + 0 >= 224) ok = 0
+                    if (o[1] + 0 == 172 && o[2] + 0 >= 16 && o[2] + 0 <= 31) ok = 0
+                    if (o[1] + 0 == 192 && o[2] + 0 == 168) ok = 0
+                    if (o[1] + 0 == 169 && o[2] + 0 == 254) ok = 0
+                    if (ok) print s
+                }
+            }' "$f" >> "$tmp"
+        else
+            echo "PERINGATAN: gagal mengunduh $url"
+        fi
+        rm -f "$f"
+    done
+    sort -u "$tmp" -o "$tmp"
+    if [[ "$(wc -l < "$tmp")" -ge 5 ]]; then
+        install -m 600 "$tmp" "$BLCACHE"
+        if ensure_sets; then load_blocklist; fi
+        echo "Daftar blokir botnet dimuat: $(wc -l < "$BLCACHE") entri."
+    else
+        echo "PERINGATAN: daftar blokir kosong/gagal diunduh, memakai cache lama (jika ada)."
+    fi
+    rm -f "$tmp"
+    return 0
+}
+
+fetch_cf() {
+    [[ "$BEHIND_CLOUDFLARE" == 1 ]] || return 0
+    local v
+    for v in 4 6; do
+        if curl -fsS --max-time 15 "https://www.cloudflare.com/ips-v$v" -o "/etc/layer4-cf$v.tmp" && [[ -s "/etc/layer4-cf$v.tmp" ]]; then
+            { cat "/etc/layer4-cf$v.tmp"; echo; } > "/etc/layer4-cf$v.txt"
+        else
+            echo "PERINGATAN: gagal mengambil IP Cloudflare v$v."
+        fi
+        rm -f "/etc/layer4-cf$v.tmp"
+    done
+    return 0
+}
+
+# lepas semua hook ke chain kita (berdasarkan isi iptables, bukan tebakan interface)
+unhook() {
+    local t="$1" pair hook ch r
+    local -a a
+    for pair in PREROUTING:L4_GUARD FORWARD:L4_OUT OUTPUT:L4_OUTH; do
+        hook="${pair%%:*}"; ch="${pair##*:}"
+        while read -r r; do
+            [[ -n "$r" ]] || continue
+            read -ra a <<<"${r#-A }"
+            "$t" -w -t mangle -D "${a[@]}" 2>/dev/null || true
+        done < <({ "$t" -w -t mangle -S "$hook" 2>/dev/null | grep -- "-j $ch\$"; } || true)
+    done
+    return 0
+}
+
+hook() {
+    local t="$1" v="$2" dev b
+    for dev in $(interfaces); do
+        "$t" -w -t mangle -I PREROUTING 1 -i "$dev" -j "$CHAIN"
+        if [[ "$OUT_GUARD" == 1 ]]; then
+            for b in $(bridges); do
+                "$t" -w -t mangle -I FORWARD 1 -i "$b" -o "$dev" -j L4_OUT
+            done
+        fi
+    done
+    if [[ "$OUT_GUARD" == 1 && "$v" == 4 && "$SETS_OK" == 1 && "$BLOCKLIST" == 1 ]]; then
+        "$t" -w -t mangle -I OUTPUT 1 -j L4_OUTH
+    fi
+    return 0
+}
+
+apply() {
+    local v t ok
+    [[ -n "$(interfaces)" ]] || { echo "ERROR: interface internet tidak ditemukan."; exit 1; }
+    if [[ -f "$SYSCTL" ]]; then sysctl -e -p "$SYSCTL" >/dev/null 2>&1 || true; fi
+    SETS_OK=0
+    if ensure_sets; then
+        SETS_OK=1
+        load_blocklist
+    else
+        echo "PERINGATAN: ipset tidak tersedia, auto-ban dan daftar blokir botnet nonaktif."
+    fi
+    for v in 4 6; do
+        t="$(ipt_for $v)"
+        command -v "$t" >/dev/null 2>&1 || continue
+        ok=0
+        load_rules "$v" "$t" && ok=1
+        if [[ $ok == 0 && $SETS_OK == 1 ]]; then
+            echo "PERINGATAN: kernel menolak aturan ipset, mencoba tanpa auto-ban/daftar blokir."
+            SETS_OK=0
+            load_rules "$v" "$t" && ok=1
+        fi
+        if [[ $ok == 0 ]]; then
+            echo "PERINGATAN: aturan IPv$v gagal diterapkan."
+            if [[ $v == 4 ]]; then exit 1; fi
+            continue
+        fi
+        unhook "$t"
+        hook "$t" "$v"
+        echo "IPv$v aktif pada: $(interfaces | tr '\n' ' ')"
+    done
+}
+
+stop() {
+    local v t ch s
+    for v in 4 6; do
+        t="$(ipt_for $v)"
+        command -v "$t" >/dev/null 2>&1 || continue
+        unhook "$t"
+        for ch in $ALL_CHAINS; do "$t" -w -t mangle -F "$ch" 2>/dev/null || true; done
+        for ch in $ALL_CHAINS; do "$t" -w -t mangle -X "$ch" 2>/dev/null || true; done
+    done
+    if command -v ipset >/dev/null 2>&1; then
+        for s in l4_ban l4_ban6 l4_bl l4_bl_new; do ipset destroy "$s" 2>/dev/null || true; done
+    fi
+    echo "Proteksi Layer 4 dilepas."
+}
+
+update_all() {
+    fetch_cf
+    update_blocklist
+    if iptables -w -t mangle -nL "$CHAIN" >/dev/null 2>&1; then apply; fi
+    return 0
+}
+
+show_status() {
+    iptables -w -t mangle -L "$CHAIN" -v -n
+    echo; echo "=== Anti botnet keluar (kontainer) ==="
+    iptables -w -t mangle -L L4_OUT -v -n 2>/dev/null || echo "(nonaktif)"
+    echo; echo "=== ipset ==="
+    if command -v ipset >/dev/null 2>&1; then
+        local s
+        for s in l4_ban l4_ban6 l4_bl; do ipset list -t "$s" 2>/dev/null | grep -E '^(Name|Number of entries)' || true; done
+    fi
+    return 0
+}
+
+show_banned() {
+    local s
+    for s in l4_ban l4_ban6; do
+        ipset list "$s" 2>/dev/null | sed -n '/^Members:/,$p' || true
+    done
+    return 0
+}
+
+unban() {
+    local ip="${1:-}" s=l4_ban
+    [[ -n "$ip" ]] || { echo "Pakai: $0 unban IP"; exit 2; }
+    if [[ "$ip" == *:* ]]; then s=l4_ban6; fi
+    if ipset del "$s" "$ip" 2>/dev/null; then echo "IP $ip dibuka dari ban."; else echo "IP $ip tidak ada di daftar ban."; fi
+}
+
+# Bersihkan firewall lama yang memblokir semua koneksi web dan membatasi bandwidth
+cleanup_old() {
+    if iptables -S INPUT 2>/dev/null | grep -q "OBLITERATE_BLOCK"; then
+        echo "Firewall lama terdeteksi, membersihkan..."
+        iptables-save > "/root/iptables-sebelum-layer4-$(date +%s).rules"
+        iptables -P INPUT ACCEPT
+        iptables -F INPUT
+        iptables -t mangle -F PREROUTING
+        iptables -D FORWARD -p tcp --tcp-flags SYN,ACK SYN,ACK -m tcpmss --mss 1:500 -j DROP 2>/dev/null || true
+        iptables -D FORWARD -p tcp --tcp-flags SYN,ACK SYN,ACK -m tcpmss --mss 9000:65535 -j DROP 2>/dev/null || true
+        command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+        command -v fail2ban-client >/dev/null 2>&1 && systemctl restart fail2ban 2>/dev/null || true
+    fi
+    local dev
+    for dev in $(interfaces); do
+        if tc class show dev "$dev" 2>/dev/null | grep -q "class htb 1:30 .*rate 10Mbit"; then
+            tc qdisc del dev "$dev" root 2>/dev/null || true
+            echo "Batas bandwidth lama pada $dev dilepas."
+        fi
+    done
+    if [[ -f /etc/sysctl.d/99-hardening.conf ]]; then
+        mv /etc/sysctl.d/99-hardening.conf "/root/99-hardening.conf.bak"
+    fi
+    if [[ -f /etc/fail2ban/jail.local ]] && grep -q "nginx-http2-reset" /etc/fail2ban/jail.local; then
+        mv /etc/fail2ban/jail.local /root/jail.local.lama.bak
+        echo "jail.local lama dipindahkan ke /root/jail.local.lama.bak"
+    fi
+    return 0
+}
+
+install_all() {
+    command -v iptables >/dev/null 2>&1 || apt-get install -y iptables
+    command -v ipset >/dev/null 2>&1 || apt-get install -y ipset || echo "PERINGATAN: ipset tidak terpasang (auto-ban & daftar blokir botnet nonaktif)."
+    command -v curl >/dev/null 2>&1 || apt-get install -y curl || echo "PERINGATAN: curl tidak terpasang."
+    command -v fail2ban-client >/dev/null 2>&1 || apt-get install -y fail2ban || echo "PERINGATAN: fail2ban tidak terpasang."
+    cleanup_old
+
+    # IP admin yang sedang login SSH otomatis di-whitelist
+    local me="${SSH_CONNECTION:-}"; me="${me%% *}"
+    if [[ "$me" =~ ^[0-9.]+$ && " $WHITELIST " != *" $me "* ]]; then WHITELIST="$WHITELIST $me"; echo "IP kamu ($me) masuk whitelist."; fi
+
+    # simpan pengaturan; pengaturan baru ditambahkan ke file lama tanpa menimpa nilai yang sudah ada
+    local k
+    if [[ ! -f "$CONF" ]]; then echo "# Pengaturan Layer 4 (setelah diubah: systemctl restart layer4-guard)" > "$CONF"; fi
+    chmod 600 "$CONF"
+    for k in $CONF_KEYS; do
+        grep -q "^$k=" "$CONF" || printf '%s="%s"\n' "$k" "${!k}" >> "$CONF"
+    done
+    fetch_cf
+
+    local mem ct
+    mem=$(awk '/MemTotal/{print int($2/1048576)+1}' /proc/meminfo)
+    ct=$((mem * 131072)); ((ct > 2097152)) && ct=2097152
+    modprobe nf_conntrack 2>/dev/null || true
+    cat > "$SYSCTL" <<SYS
+net.ipv4.tcp_syncookies=1
+net.ipv4.tcp_synack_retries=2
+net.ipv4.tcp_max_syn_backlog=65536
+net.core.somaxconn=65535
+net.core.netdev_max_backlog=65535
+net.ipv4.tcp_fin_timeout=15
+net.ipv4.tcp_rfc1337=1
+net.ipv4.tcp_max_tw_buckets=200000
+net.netfilter.nf_conntrack_max=$ct
+net.netfilter.nf_conntrack_tcp_loose=0
+net.netfilter.nf_conntrack_tcp_timeout_syn_sent=60
+net.netfilter.nf_conntrack_tcp_timeout_syn_recv=30
+net.netfilter.nf_conntrack_tcp_timeout_established=43200
+net.netfilter.nf_conntrack_tcp_timeout_time_wait=60
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait=60
+net.netfilter.nf_conntrack_icmp_timeout=10
+net.netfilter.nf_conntrack_icmpv6_timeout=10
+net.ipv4.conf.all.rp_filter=2
+net.ipv4.conf.default.rp_filter=2
+net.ipv4.conf.all.accept_redirects=0
+net.ipv4.conf.default.accept_redirects=0
+net.ipv4.conf.all.secure_redirects=0
+net.ipv4.conf.all.send_redirects=0
+net.ipv4.conf.default.send_redirects=0
+net.ipv4.conf.all.accept_source_route=0
+net.ipv4.conf.default.accept_source_route=0
+net.ipv6.conf.all.accept_redirects=0
+net.ipv6.conf.default.accept_redirects=0
+net.ipv6.conf.all.accept_source_route=0
+net.ipv4.icmp_echo_ignore_broadcasts=1
+net.ipv4.icmp_ignore_bogus_error_responses=1
+net.ipv4.ipfrag_high_thresh=8388608
+net.ipv4.ipfrag_time=15
+SYS
+
+    if command -v fail2ban-client >/dev/null 2>&1; then
+        mkdir -p /etc/fail2ban/jail.d
+        cat > /etc/fail2ban/jail.d/layer4.conf <<F2B
+[sshd]
+enabled = true
+backend = systemd
+port = $(ssh_ports | xargs | tr ' ' ',')
+maxretry = 8
+findtime = 600
+bantime = 3600
+ignoreip = 127.0.0.1/8 ::1 $WHITELIST $WHITELIST6
+F2B
+        systemctl enable fail2ban >/dev/null 2>&1 || true
+        systemctl restart fail2ban || echo "PERINGATAN: fail2ban gagal start (cek: journalctl -u fail2ban)."
+    fi
+
+    [[ "$(readlink -f "$0")" == "$SELF" ]] || install -m 700 "$0" "$SELF"
+    cat > "$UNIT" <<U
+[Unit]
+Description=Layer 4 Anti DDoS + Anti Botnet
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$SELF apply
+ExecReload=$SELF apply
+ExecStop=$SELF stop
+
+[Install]
+WantedBy=multi-user.target
+U
+    cat > "$UPD_UNIT" <<U
+[Unit]
+Description=Layer 4 - update daftar blokir botnet dan IP Cloudflare
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$SELF update
+U
+    cat > "$UPD_TIMER" <<U
+[Unit]
+Description=Update harian Layer 4
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+U
+    update_blocklist
+    apply
+    systemctl daemon-reload
+    systemctl enable layer4-guard >/dev/null 2>&1
+    systemctl restart layer4-guard
+    systemctl enable --now layer4-update.timer >/dev/null 2>&1 || true
+    echo "Selesai. Pengaturan: $CONF (setelah diubah: systemctl restart layer4-guard)"
+    echo "Perintah: layer4-guard status | banned | unban IP | update"
+    echo "PENTING: buka sesi SSH baru untuk memastikan masih bisa login."
+}
+
+case "${1:-install}" in
+    install) install_all ;;
+    apply) apply ;;
+    stop) stop ;;
+    update) update_all ;;
+    status) show_status ;;
+    banned) show_banned ;;
+    unban) unban "${2:-}" ;;
+    *) echo "Pakai: $0 [install|apply|stop|status|update|banned|unban IP]"; exit 2 ;;
+esac
+RXMOD_LAYER4
+chown root:root "$CAPTCHA_DIR/layer4.sh"
+chmod 755 "$CAPTCHA_DIR/layer4.sh"
+
+# ===== antiproxy.sh =====
+cat > "$CAPTCHA_DIR/antiproxy.sh" <<'RXMOD_ANTIPROXY'
+#!/usr/bin/env bash
+# ANTIPROXY - menahan serangan HTTP yang datang dari banyak proxy/IP (nginx).
+# Pakai: bash antiproxy.sh [install|update|attack-on|attack-off|status|uninstall]
+#   install    : blokir proxy/Tor yang terdaftar, daftar diperbarui tiap 6 jam
+#   attack-on  : saat diserang: verifikasi JavaScript + limit GLOBAL login dan API
+#   attack-off : kembali normal
+set -Eeuo pipefail
+
+[[ "$EUID" -eq 0 ]] || { echo "Jalankan sebagai root."; exit 1; }
+command -v nginx >/dev/null || { echo "ERROR: nginx belum terpasang."; exit 1; }
+command -v python3 >/dev/null || { echo "ERROR: python3 belum terpasang."; exit 1; }
+
+ACTION="${1:-install}"
+case "$ACTION" in install|update|attack-on|attack-off|status|uninstall) ;;
+    *) echo "Pakai: $0 [install|update|attack-on|attack-off|status|uninstall]"; exit 2 ;;
+esac
+
+SELF="${SELF:-/usr/local/sbin/antiproxy}"
+UNITDIR="${UNITDIR:-/etc/systemd/system}"
+export ACTION NGINX_DIR="${NGINX_DIR:-/etc/nginx}" DATA="${DATA:-/etc/antiproxy}" SITE_MATCH="${SITE_MATCH:-pterodactyl/public}"
+
+python3 - <<'PY'
+import glob, ipaddress, json, os, re, secrets, subprocess, sys, urllib.request
+
+E = os.environ
+root, data, action = E["NGINX_DIR"], E["DATA"], E["ACTION"]
+conf = root + "/conf.d/antiproxy.conf"
+snippet = root + "/antiproxy.snippet"
+include = "include %s;" % snippet
+cfg_file = data + "/config.json"
+list_file = data + "/proxies.txt"
+os.makedirs(data, exist_ok=True)
+
+cfg = {
+    "whitelist": ["114.10.134.224", "68.183.228.145", "168.144.129.131"],
+    "block_list": True,          # false = daftar proxy tidak dipakai
+    "auth_global_rps": 10,       # mode serangan: total semua IP ke /auth/
+    "api_global_rps": 100,       # mode serangan: total semua IP ke /api/ (selain Wings)
+    "urls": [
+        "https://check.torproject.org/torbulkexitlist",
+        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/tor_exits.ipset",
+        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/sslproxies_30d.ipset",
+        "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/socks_proxy_30d.ipset",
+    ],
+    "attack": False,
+    "token": "",
+}
+if os.path.exists(cfg_file):
+    cfg.update(json.load(open(cfg_file)))
+
+def read(p):
+    return open(p, errors="surrogateescape").read() if os.path.isfile(p) else None
+
+def write(p, t):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", errors="surrogateescape") as f:
+        f.write(t)
+
+def entries():
+    return [l for l in (read(list_file) or "").split("\n") if l]
+
+if action == "status":
+    print("Mode serangan :", "AKTIF" if cfg["attack"] else "mati")
+    print("Daftar proxy  :", len(entries()), "entri", "" if cfg["block_list"] else "(tidak dipakai)")
+    print("Terpasang     :", os.path.exists(conf))
+    sys.exit(0)
+
+if action in ("update", "attack-on", "attack-off") and not os.path.exists(conf):
+    sys.exit("ERROR: belum terpasang, jalankan: bash antiproxy.sh install")
+
+def fetch_lists():
+    found = set()
+    for url in cfg["urls"]:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "antiproxy"})
+            body = urllib.request.urlopen(req, timeout=30).read(8 << 20).decode("utf-8", "ignore")
+        except Exception as e:
+            print("PERINGATAN: gagal mengambil %s (%s)" % (url, e))
+            continue
+        for line in body.splitlines():
+            try:
+                net = ipaddress.ip_network(line.strip(), strict=False)
+            except ValueError:
+                continue
+            # tolak alamat privat dan blok yang terlalu lebar
+            if net.is_global and net.prefixlen >= (16 if net.version == 4 else 48):
+                found.add(str(net))
+    if len(found) > 300000:
+        print("PERINGATAN: daftar terlalu besar, daftar lama dipertahankan.")
+    elif found:
+        write(list_file, "\n".join(sorted(found)) + "\n")
+    else:
+        print("PERINGATAN: tidak ada data baru, daftar lama dipertahankan.")
+
+if action in ("install", "update"):
+    fetch_lists()
+if action == "attack-on":
+    cfg["attack"], cfg["token"] = True, secrets.token_hex(16)
+if action == "attack-off":
+    cfg["attack"] = False
+
+sites = set()
+for p in glob.glob(root + "/sites-enabled/*") + glob.glob(root + "/conf.d/*.conf"):
+    r = os.path.realpath(p)
+    if r != conf and os.path.isfile(r):
+        t = read(r)
+        if E["SITE_MATCH"] in t or include in t:
+            sites.add(r)
+if not sites:
+    sys.exit("ERROR: konfigurasi nginx panel tidak ditemukan (atur SITE_MATCH).")
+
+before = {p: read(p) for p in list(sites) + [conf, snippet]}
+
+def restore():
+    for p, t in before.items():
+        if t is None:
+            if os.path.exists(p):
+                os.remove(p)
+        else:
+            write(p, t)
+
+for p in sites:
+    write(p, re.sub(r"(?m)^[ \t]*%s[ \t]*\n" % re.escape(include), "", before[p]))
+for p in (conf, snippet):
+    if os.path.exists(p):
+        os.remove(p)
+
+if action != "uninstall":
+    white = ["127.0.0.1"] + [str(ipaddress.ip_network(i, strict=False)) for i in cfg["whitelist"]]
+    block = entries() if cfg["block_list"] else []
+    out = ["# dibuat oleh antiproxy.sh",
+           "geo $ap_white {\n    default 0;\n%s}" % "".join("    %s 1;\n" % i for i in sorted(set(white))),
+           "geo $ap_proxy {\n    default 0;\n%s}" % "".join("    %s 1;\n" % i for i in block),
+           'map "$ap_white$ap_proxy" $ap_deny { default 0; "01" 1; }']
+    snip = ["if ($ap_deny) { return 403; }"]
+    if cfg["attack"]:
+        token = cfg["token"]
+        assert re.fullmatch(r"[0-9a-f]{32}", token)
+        out += [
+            'map "$ap_white:$cookie_rx_ap:$request_uri" $ap_challenge {\n'
+            "    default 1;\n"
+            "    ~^1: 0;\n"
+            "    ~^0:%s: 0;\n" % token +
+            "    # API, Wings, dan sertifikat SSL tidak diberi verifikasi\n"
+            "    ~^0:[^:]*:/(api/|\\.well-known/) 0;\n}",
+            'map "$ap_white:$request_uri" $ap_auth_key { default ""; ~^0:/auth/ all; }',
+            'map "$ap_white:$request_uri" $ap_api_key { default ""; ~^0:/api/remote ""; ~^0:/api/ all; }',
+            "limit_req_zone $ap_auth_key zone=ap_auth:1m rate=%dr/s;" % int(cfg["auth_global_rps"]),
+            "limit_req_zone $ap_api_key zone=ap_api:1m rate=%dr/s;" % int(cfg["api_global_rps"]),
+        ]
+        page = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+                '<title>Verifikasi</title><p id="m">Memeriksa browser kamu...</p>'
+                '<noscript>Aktifkan JavaScript untuk melanjutkan.</noscript><script>'
+                'setTimeout(function(){document.cookie="rx_ap=%s; path=/; max-age=3600; SameSite=Lax";'
+                'if(document.cookie.indexOf("rx_ap=%s")>-1){location.reload()}'
+                'else{document.getElementById("m").textContent="Aktifkan cookie untuk melanjutkan."}},1500)'
+                '</script>') % (token, token)
+        snip += [
+            "error_page 418 = @antiproxy_check;",
+            "if ($ap_challenge) { return 418; }",
+            "location @antiproxy_check {",
+            "    default_type text/html;",
+            '    add_header Cache-Control "no-store" always;',
+            "    return 503 '%s';" % page,
+            "}",
+            "limit_req zone=ap_auth burst=30 nodelay;",
+            "limit_req zone=ap_api burst=200 nodelay;",
+        ]
+        used = "".join(read(p) for p in sites)
+        if "limit_req_log_level" not in used:
+            # penolakan limit global tidak boleh membuat user biasa di-ban fail2ban
+            snip.append("limit_req_log_level notice;")
+    write(conf, "\n".join(out) + "\n")
+    write(snippet, "\n".join(snip) + "\n")
+    for p in sites:
+        t, n = re.subn(r"(?m)^([ \t]*server[ \t]*\{[ \t]*)$", lambda m: m.group(1) + "\n    " + include, read(p))
+        if not n:
+            restore()
+            sys.exit("ERROR: blok server tidak ditemukan di " + p)
+        write(p, t)
+
+test = subprocess.run(["nginx", "-t"], capture_output=True, text=True)
+if test.returncode != 0:
+    restore()
+    sys.exit("ERROR: nginx -t gagal, file dikembalikan.\n" + test.stderr)
+subprocess.run(["systemctl", "reload", "nginx"], check=True)
+write(cfg_file, json.dumps(cfg, indent=2))
+os.chmod(cfg_file, 0o600)
+print("OK: %s | mode serangan %s | %d entri proxy" % (action, "AKTIF" if cfg["attack"] else "mati", len(entries()) if cfg["block_list"] else 0))
+PY
+
+if [[ "$ACTION" == install ]]; then
+    [[ "$(readlink -f "$0")" == "$SELF" ]] || install -m 700 "$0" "$SELF"
+    printf '[Unit]\nDescription=Perbarui daftar antiproxy\nAfter=network-online.target\n\n[Service]\nType=oneshot\nExecStart=%s update\n' "$SELF" > "$UNITDIR/antiproxy.service"
+    printf '[Unit]\nDescription=Jadwal antiproxy\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=6h\n\n[Install]\nWantedBy=timers.target\n' > "$UNITDIR/antiproxy.timer"
+    systemctl daemon-reload
+    systemctl enable --now antiproxy.timer >/dev/null 2>&1 || echo "PERINGATAN: jadwal pembaruan gagal diaktifkan."
+elif [[ "$ACTION" == uninstall ]]; then
+    systemctl disable --now antiproxy.timer >/dev/null 2>&1 || true
+    rm -f "$UNITDIR/antiproxy.service" "$UNITDIR/antiproxy.timer" "$SELF"
+    systemctl daemon-reload
+fi
+RXMOD_ANTIPROXY
+chown root:root "$CAPTCHA_DIR/antiproxy.sh"
+chmod 755 "$CAPTCHA_DIR/antiproxy.sh"
+
+# ===== antikillssh.sh =====
+cat > "$CAPTCHA_DIR/antikill.sh" <<'RXMOD_ANTIKILL'
+#!/usr/bin/env bash
+# SSH GUARD - Anti Kill SSH + Anti Brute Force / Password Acak (1 file, mandiri)
+#
+# Pakai:
+#   bash ssh-guard.sh install            pasang semua proteksi
+#   bash ssh-guard.sh uninstall          lepas semua proteksi
+#   bash ssh-guard.sh status             lihat kondisi
+#   bash ssh-guard.sh whitelist <IP>     tambah IP tepercaya (tidak dibatasi/di-ban)
+#   bash ssh-guard.sh unban <IP>         buka ban IP
+#   bash ssh-guard.sh pause | resume     jeda watchdog (saat maintenance sshd)
+#
+# Lapisan proteksi:
+#   1. Firewall (iptables/ip6tables): batasi koneksi baru & koneksi bersamaan per IP
+#      -> flood ditolak di kernel, sshd tidak ikut terbebani.
+#   2. sshd: MaxStartups/PerSource*, MaxAuthTries, LoginGraceTime (batasi login belum
+#      terautentikasi), opsional matikan password login / batasi user.
+#   3. fail2ban (mode aggressive): ban IP yang gagal login atau coba user acak,
+#      ban makin lama untuk pelanggar berulang + jail recidive.
+#   4. Anti Kill: systemd Restart=always, OOMScoreAdjust, watchdog timer 30 detik,
+#      pulihkan konfigurasi sshd terakhir yang valid jika sshd mati karena config rusak.
+#
+# Variabel (opsional, contoh: PASSWORD_AUTH=off bash ssh-guard.sh install):
+#   WHITELIST      IP/CIDR tepercaya dipisah spasi (IP sesi SSH kamu otomatis ditambahkan)
+#   RATE_NEW       koneksi baru per IP per menit ke port SSH      (default 12)
+#   BURST_NEW      lonjakan yang diizinkan                         (default 20)
+#   MAX_CONN       koneksi SSH bersamaan per IP                    (default 10)
+#   MAX_RETRY      gagal login sebelum di-ban                      (default 3)
+#   FINDTIME       jendela hitung gagal login, detik               (default 600)
+#   BANTIME        lama ban pertama, detik                         (default 3600)
+#   PASSWORD_AUTH  keep (default) | off = hanya SSH key (hanya jika key sudah ada)
+#   ALLOW_USERS    daftar user yang boleh login SSH (kosong = tidak dibatasi)
+#   WATCHDOG       1 (default) = aktifkan Anti Kill
+set -Eeuo pipefail
+
+WHITELIST="${WHITELIST:-114.10.134.224 68.183.228.145 168.144.129.131}"
+RATE_NEW="${RATE_NEW:-12}"
+BURST_NEW="${BURST_NEW:-20}"
+MAX_CONN="${MAX_CONN:-10}"
+MAX_RETRY="${MAX_RETRY:-3}"
+FINDTIME="${FINDTIME:-600}"
+BANTIME="${BANTIME:-3600}"
+PASSWORD_AUTH="${PASSWORD_AUTH:-keep}"
+ALLOW_USERS="${ALLOW_USERS:-}"
+WATCHDOG="${WATCHDOG:-1}"
+
+CONF_DIR="${CONF_DIR:-/etc/ssh-guard}"
+SSHD_DIR="${SSHD_DIR:-/etc/ssh}"
+F2B_DIR="${F2B_DIR:-/etc/fail2ban}"
+SYSD_DIR="${SYSD_DIR:-/etc/systemd/system}"
+SBIN="${SBIN:-/usr/local/sbin}"
+TS="$(date +%Y%m%d_%H%M%S)"
+
+SSHD_DROPIN="$SSHD_DIR/sshd_config.d/00-ssh-guard.conf"
+INCLUDE_MARK="# ssh-guard include"
+JAIL="$F2B_DIR/jail.d/ssh-guard.conf"
+SELF="$SBIN/ssh-guard"
+
+msg()  { echo "$*"; }
+warn() { echo "PERINGATAN: $*" >&2; }
+die()  { echo -e "ERROR: $*" >&2; exit 1; }
+
+[[ "$EUID" -eq 0 ]] || die "Jalankan sebagai root."
+ACTION="${1:-install}"
+
+# ---------- validasi input ----------
+for v in RATE_NEW BURST_NEW MAX_CONN MAX_RETRY FINDTIME BANTIME; do
+    [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v harus berupa angka > 0 (nilai: ${!v})."
+done
+[[ "$PASSWORD_AUTH" == keep || "$PASSWORD_AUTH" == off ]] || die "PASSWORD_AUTH harus keep atau off."
+[[ -z "$ALLOW_USERS" || "$ALLOW_USERS" =~ ^[A-Za-z0-9._@\ -]+$ ]] || die "ALLOW_USERS berisi karakter tidak valid."
+
+valid_ip() { [[ "$1" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]] && [[ "$1" == *.* || "$1" == *:* ]]; }
+
+# ---------- deteksi ----------
+detect_unit() {
+    if systemctl list-unit-files ssh.service 2>/dev/null | grep -q '^ssh\.service'; then echo ssh
+    elif systemctl list-unit-files sshd.service 2>/dev/null | grep -q '^sshd\.service'; then echo sshd
+    else echo ""; fi
+}
+
+detect_ports() {
+    local p
+    p="$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -un | head -n 5 | tr '\n' ' ')"
+    p="${p% }"
+    echo "${p:-22}"
+}
+
+current_ip() {
+    local ip="${SSH_CONNECTION:-}"
+    ip="${ip%% *}"
+    [[ -n "$ip" ]] || ip="$(who -m 2>/dev/null | sed -n 's/.*(\(.*\)).*/\1/p' | head -n1)"
+    if valid_ip "${ip:-}"; then echo "$ip"; fi
+}
+
+ssh_ver_ge() {  # ssh_ver_ge MAJOR MINOR
+    local M m
+    read -r M m < <(ssh -V 2>&1 | sed -n 's/.*OpenSSH_\([0-9]*\)\.\([0-9]*\).*/\1 \2/p') || true
+    [[ -n "${M:-}" ]] || return 1
+    (( M > $1 || (M == $1 && m >= $2) ))
+}
+
+has_ssh_keys() {
+    local f
+    for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
+        [[ -s "$f" ]] && grep -qE '^(ssh-|ecdsa-|sk-)' "$f" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+write_whitelist() {  # menulis ulang whitelist (unik, tervalidasi)
+    local f="$CONF_DIR/whitelist" tmp ip
+    tmp="$(mktemp)"
+    { [[ -f "$f" ]] && cat "$f"; for ip in "$@"; do echo "$ip"; done; } | while read -r ip; do
+        [[ -z "$ip" || "$ip" == \#* ]] && continue
+        valid_ip "$ip" && echo "$ip"
+    done | sort -u > "$tmp"
+    install -m 600 "$tmp" "$f"; rm -f "$tmp"
+}
+
+# ---------- fail2ban jail ----------
+write_f2b() {
+    local ports ign logsrc="" backend="auto"
+    # shellcheck disable=SC1090
+    . "$CONF_DIR/ssh-guard.conf"
+    ports="$(echo "$PORTS" | tr ' ' ',')"
+    ign="127.0.0.1/8 ::1 $(grep -vE '^\s*(#|$)' "$CONF_DIR/whitelist" | tr '\n' ' ')"
+    if [[ -f /var/log/auth.log ]]; then logsrc="logpath = /var/log/auth.log"
+    elif [[ -f /var/log/secure ]]; then logsrc="logpath = /var/log/secure"
+    else backend="systemd"; fi
+    mkdir -p "$(dirname "$JAIL")"
+    cat > "$JAIL" <<F2B
+[sshd]
+enabled = true
+mode = aggressive
+port = $ports
+backend = $backend
+$logsrc
+maxretry = $MAX_RETRY
+findtime = $FINDTIME
+bantime = $BANTIME
+bantime.increment = true
+bantime.factor = 4
+bantime.maxtime = 1w
+ignoreip = $ign
+
+[recidive]
+enabled = true
+backend = auto
+logpath = /var/log/fail2ban.log
+banaction = %(banaction_allports)s
+maxretry = 3
+findtime = 1d
+bantime = 1w
+ignoreip = $ign
+F2B
+    [[ -f /var/log/fail2ban.log ]] || sed -i '/^\[recidive\]/,$d' "$JAIL"
+}
+
+reload_f2b() {
+    command -v fail2ban-client >/dev/null || return 0
+    if fail2ban-client -t >/dev/null 2>&1; then
+        systemctl enable fail2ban >/dev/null 2>&1 || true
+        systemctl restart fail2ban || warn "fail2ban gagal start (cek: journalctl -u fail2ban)."
+    else
+        rm -f "$JAIL"
+        warn "konfigurasi fail2ban tidak valid, jail dibatalkan (proteksi firewall & sshd tetap aktif)."
+    fi
+}
+
+# ============================================================
+# STATUS / WHITELIST / UNBAN / PAUSE
+# ============================================================
+case "$ACTION" in
+    status)
+        UNIT="$(detect_unit)"
+        echo "== sshd =="; echo "unit: ${UNIT:-?} ($(systemctl is-active "${UNIT:-ssh}" 2>/dev/null || echo ?))"
+        sshd -t 2>&1 && echo "konfigurasi sshd: valid"
+        echo "== firewall (chain SSHGUARD) =="; iptables -w 5 -S SSHGUARD 2>/dev/null || echo "(tidak aktif)"
+        echo "== fail2ban sshd =="; fail2ban-client status sshd 2>/dev/null || echo "(tidak aktif)"
+        echo "== watchdog =="; systemctl is-active ssh-guard-watchdog.timer 2>/dev/null || echo "(tidak aktif)"
+        [[ -e "$CONF_DIR/pause" ]] && echo "watchdog DIJEDA (ssh-guard resume untuk melanjutkan)"
+        echo "== whitelist =="; cat "$CONF_DIR/whitelist" 2>/dev/null || true
+        exit 0 ;;
+    whitelist)
+        ip="${2:-}"; valid_ip "$ip" || die "Pakai: $0 whitelist <IP atau CIDR>"
+        [[ -f "$CONF_DIR/ssh-guard.conf" ]] || die "ssh-guard belum terpasang."
+        write_whitelist "$ip"
+        "$SBIN/ssh-guard-fw" apply || true
+        write_f2b; reload_f2b
+        msg "IP $ip ditambahkan ke whitelist."; exit 0 ;;
+    unban)
+        ip="${2:-}"; valid_ip "$ip" || die "Pakai: $0 unban <IP>"
+        for j in sshd recidive; do fail2ban-client set "$j" unbanip "$ip" 2>/dev/null || true; done
+        msg "Ban untuk $ip dibuka (jika ada)."; exit 0 ;;
+    pause)  mkdir -p "$CONF_DIR"; touch "$CONF_DIR/pause"; msg "Watchdog dijeda."; exit 0 ;;
+    resume) rm -f "$CONF_DIR/pause"; msg "Watchdog dilanjutkan."; exit 0 ;;
+    install|uninstall) ;;
+    *) die "Pakai: $0 [install|uninstall|status|whitelist IP|unban IP|pause|resume]" ;;
+esac
+
+command -v systemctl >/dev/null || die "systemd tidak ditemukan."
+command -v sshd >/dev/null || [[ -x /usr/sbin/sshd ]] || die "OpenSSH server belum terpasang."
+export PATH="$PATH:/usr/sbin:/sbin"
+UNIT="$(detect_unit)"
+[[ -n "$UNIT" ]] || die "unit ssh/sshd tidak ditemukan."
+
+# ============================================================
+# UNINSTALL
+# ============================================================
+if [[ "$ACTION" == uninstall ]]; then
+    systemctl disable --now ssh-guard-watchdog.timer >/dev/null 2>&1 || true
+    "$SBIN/ssh-guard-fw" clear 2>/dev/null || true
+    systemctl disable --now ssh-guard-fw.service >/dev/null 2>&1 || true
+    rm -f "$SYSD_DIR"/ssh-guard-fw.service "$SYSD_DIR"/ssh-guard-watchdog.service "$SYSD_DIR"/ssh-guard-watchdog.timer
+    rm -f "$SYSD_DIR/$UNIT.service.d/ssh-guard.conf"
+    rmdir "$SYSD_DIR/$UNIT.service.d" 2>/dev/null || true
+    systemctl daemon-reload
+
+    if [[ -f "$SSHD_DROPIN" || -f "$SSHD_DIR/sshd_config" ]]; then
+        cp -a "$SSHD_DIR/sshd_config" "/tmp/sshd_config.guard.$TS" 2>/dev/null || true
+        rm -f "$SSHD_DROPIN"
+        sed -i "/$INCLUDE_MARK/,+1d" "$SSHD_DIR/sshd_config" 2>/dev/null || true
+        if sshd -t 2>/dev/null; then
+            systemctl reload "$UNIT" 2>/dev/null || true
+        else
+            cp -a "/tmp/sshd_config.guard.$TS" "$SSHD_DIR/sshd_config" 2>/dev/null || true
+            warn "sshd -t gagal setelah uninstall, konfigurasi dikembalikan (cek manual)."
+        fi
+    fi
+    rm -f "$JAIL"
+    command -v fail2ban-client >/dev/null && systemctl restart fail2ban 2>/dev/null || true
+    rm -f "$SBIN/ssh-guard-fw" "$SBIN/ssh-guard-watch" "$SELF"
+    rm -rf "$CONF_DIR"
+    msg "Selesai: SSH Guard dilepas. (Backup konfigurasi lama tetap ada di /root/ssh-guard-backup-*)"
+    exit 0
+fi
+
+# ============================================================
+# INSTALL
+# ============================================================
+sshd -t 2>/dev/null || die "konfigurasi sshd saat ini sudah tidak valid. Perbaiki dulu (sshd -t)."
+
+PORTS="$(detect_ports)"
+for p in $PORTS; do [[ "$p" =~ ^[0-9]+$ ]] || die "port SSH tidak valid: $p"; done
+CUR_IP="$(current_ip || true)"
+
+msg "Memasang SSH Guard (unit: $UNIT, port: $PORTS${CUR_IP:+, IP sesi kamu $CUR_IP di-whitelist})"
+
+# paket
+need=()
+command -v iptables >/dev/null || need+=(iptables)
+command -v fail2ban-client >/dev/null || need+=(fail2ban)
+if ((${#need[@]})); then
+    apt-get install -y "${need[@]}" >/dev/null 2>&1 || warn "gagal memasang: ${need[*]} (bagian terkait dilewati)."
+fi
+
+# lepas pemasangan lama bila ada (agar bisa dijalankan berulang)
+[[ -x "$SBIN/ssh-guard-fw" ]] && "$SBIN/ssh-guard-fw" clear 2>/dev/null || true
+
+BACKUP="/root/ssh-guard-backup-$TS"
+mkdir -p "$BACKUP"; chmod 700 "$BACKUP"
+cp -a "$SSHD_DIR/sshd_config" "$BACKUP/" 
+[[ -d "$SSHD_DIR/sshd_config.d" ]] && cp -a "$SSHD_DIR/sshd_config.d" "$BACKUP/" || true
+
+mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
+write_whitelist $WHITELIST ${CUR_IP:+"$CUR_IP"}
+
+SOCKET=""
+systemctl is-active --quiet ssh.socket 2>/dev/null && SOCKET="ssh.socket" || true
+cat > "$CONF_DIR/ssh-guard.conf" <<CONF
+UNIT="$UNIT"
+SOCKET="$SOCKET"
+PORTS="$PORTS"
+RATE_NEW="$RATE_NEW"
+BURST_NEW="$BURST_NEW"
+MAX_CONN="$MAX_CONN"
+MAX_RETRY="$MAX_RETRY"
+FINDTIME="$FINDTIME"
+BANTIME="$BANTIME"
+CONF
+chmod 600 "$CONF_DIR/ssh-guard.conf"
+
+# ---------- 1. sshd ----------
+rollback_sshd() {
+    cp -a "$BACKUP/sshd_config" "$SSHD_DIR/sshd_config"
+    rm -f "$SSHD_DROPIN"
+}
+
+mkdir -p "$SSHD_DIR/sshd_config.d"
+if ! grep -qiE '^\s*Include\s+.*sshd_config\.d' "$SSHD_DIR/sshd_config"; then
+    sed -i "1i $INCLUDE_MARK\nInclude $SSHD_DIR/sshd_config.d/*.conf" "$SSHD_DIR/sshd_config"
+fi
+
+{
+    echo "# dibuat oleh ssh-guard (nilai pertama di sshd yang berlaku, jadi file ini diberi prefix 00)"
+    echo "MaxAuthTries 3"
+    echo "LoginGraceTime 20"
+    echo "MaxStartups 10:30:40"
+    echo "MaxSessions 10"
+    echo "ClientAliveInterval 60"
+    echo "ClientAliveCountMax 3"
+    echo "PermitEmptyPasswords no"
+    echo "UseDNS no"
+    if ssh_ver_ge 8 7; then
+        echo "PerSourceNetBlockSize 32:64"
+        echo "PerSourceMaxStartups 4"
+    fi
+    if ssh_ver_ge 9 8; then
+        echo "PerSourcePenalties crash:90s authfail:10m noauth:30s grace-exceeded:2m max:1h min:1m"
+    fi
+    if [[ "$PASSWORD_AUTH" == off ]]; then
+        if has_ssh_keys; then
+            echo "PasswordAuthentication no"
+            if ssh_ver_ge 8 7; then echo "KbdInteractiveAuthentication no"; else echo "ChallengeResponseAuthentication no"; fi
+            echo "PermitRootLogin prohibit-password"
+        else
+            warn "PASSWORD_AUTH=off dibatalkan: belum ada SSH key (authorized_keys) di server. Login password tetap aktif agar kamu tidak terkunci."
+        fi
+    fi
+    if [[ -n "$ALLOW_USERS" ]]; then
+        echo "AllowUsers $ALLOW_USERS"
+    fi
+} > "$SSHD_DROPIN"
+chmod 644 "$SSHD_DROPIN"
+
+if ! sshd -t 2>"/tmp/sshd-guard-err.$TS"; then
+    err="$(cat "/tmp/sshd-guard-err.$TS")"
+    rollback_sshd
+    die "konfigurasi sshd baru ditolak, dikembalikan:\n$err"
+fi
+systemctl reload "$UNIT" 2>/dev/null || warn "reload sshd gagal (sesi lama tetap aman)."
+
+# snapshot konfigurasi valid terakhir (dipakai watchdog untuk pemulihan)
+rm -rf "$CONF_DIR/good"; mkdir -p "$CONF_DIR/good"
+cp -a "$SSHD_DIR/sshd_config" "$CONF_DIR/good/"
+cp -a "$SSHD_DIR/sshd_config.d" "$CONF_DIR/good/"
+
+# ---------- 2. Anti Kill: systemd drop-in ----------
+if [[ "$WATCHDOG" == 1 ]]; then
+    mkdir -p "$SYSD_DIR/$UNIT.service.d"
+    cat > "$SYSD_DIR/$UNIT.service.d/ssh-guard.conf" <<'DROP'
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+Restart=always
+RestartSec=2
+OOMScoreAdjust=-1000
+DROP
+    systemctl daemon-reload
+    # proses sshd yang sedang berjalan ikut dilindungi dari OOM killer (tanpa restart)
+    pid="$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null || echo 0)"
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 && -w "/proc/$pid/oom_score_adj" ]] && echo -1000 > "/proc/$pid/oom_score_adj" 2>/dev/null || true
+fi
+
+# ---------- 3. Firewall helper ----------
+cat > "$SBIN/ssh-guard-fw" <<'FWSH'
+#!/usr/bin/env bash
+# dibuat oleh ssh-guard: pasang / lepas aturan firewall SSH
+set -u
+CONF="@CONF@"
+# shellcheck disable=SC1090,SC1091
+. "$CONF/ssh-guard.conf"
+CH=SSHGUARD
+
+drop_jumps() {
+    local ipt="$1" p i
+    for p in $PORTS; do
+        for i in 1 2 3 4 5; do "$ipt" -w 5 -D INPUT -p tcp --dport "$p" -j "$CH" 2>/dev/null || break; done
+    done
+}
+
+apply_one() {
+    local ipt="$1" fam="$2" mask ip p
+    command -v "$ipt" >/dev/null || return 0
+    [[ "$fam" == 4 ]] && mask=32 || mask=64
+    "$ipt" -w 5 -N "$CH" 2>/dev/null || true
+    drop_jumps "$ipt"
+    "$ipt" -w 5 -F "$CH"
+    "$ipt" -w 5 -A "$CH" -i lo -j RETURN
+    while read -r ip; do
+        [[ -z "$ip" || "$ip" == \#* ]] && continue
+        if [[ "$fam" == 6 && "$ip" == *:* ]] || [[ "$fam" == 4 && "$ip" != *:* ]]; then
+            "$ipt" -w 5 -A "$CH" -s "$ip" -j RETURN
+        fi
+    done < "$CONF/whitelist"
+    # koneksi bersamaan per IP (IPv6 dihitung per /64 supaya tidak bisa ganti-ganti alamat)
+    "$ipt" -w 5 -A "$CH" -p tcp --syn -m connlimit --connlimit-above "$MAX_CONN" --connlimit-mask "$mask" -j DROP
+    # laju koneksi baru per IP
+    "$ipt" -w 5 -A "$CH" -p tcp --syn -m hashlimit --hashlimit-above "${RATE_NEW}/min" --hashlimit-burst "$BURST_NEW" \
+        --hashlimit-mode srcip --hashlimit-srcmask "$mask" --hashlimit-name "sshg$fam" --hashlimit-htable-expire 120000 -j DROP
+    for p in $PORTS; do
+        "$ipt" -w 5 -I INPUT 1 -p tcp --dport "$p" -j "$CH"
+    done
+}
+
+clear_one() {
+    local ipt="$1"
+    command -v "$ipt" >/dev/null || return 0
+    drop_jumps "$ipt"
+    "$ipt" -w 5 -F "$CH" 2>/dev/null || true
+    "$ipt" -w 5 -X "$CH" 2>/dev/null || true
+}
+
+case "${1:-apply}" in
+    apply) apply_one iptables 4; apply_one ip6tables 6 ;;
+    clear) clear_one iptables; clear_one ip6tables ;;
+    *) echo "pakai: $0 [apply|clear]"; exit 2 ;;
+esac
+exit 0
+FWSH
+sed -i "s|@CONF@|$CONF_DIR|g" "$SBIN/ssh-guard-fw"
+chmod 755 "$SBIN/ssh-guard-fw"
+
+cat > "$SYSD_DIR/ssh-guard-fw.service" <<UNITF
+[Unit]
+Description=SSH Guard firewall (rate limit per IP)
+After=network-pre.target
+Before=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$SBIN/ssh-guard-fw apply
+ExecStop=$SBIN/ssh-guard-fw clear
+
+[Install]
+WantedBy=multi-user.target
+UNITF
+
+# ---------- 4. Watchdog ----------
+cat > "$SBIN/ssh-guard-watch" <<'WSH'
+#!/usr/bin/env bash
+# dibuat oleh ssh-guard: pastikan sshd selalu hidup & mendengarkan
+set -u
+CONF="@CONF@"
+SSHD_DIR="@SSHD@"
+[[ -e "$CONF/pause" ]] && exit 0
+# shellcheck disable=SC1090,SC1091
+. "$CONF/ssh-guard.conf"
+log() { logger -t ssh-guard "$*" 2>/dev/null || true; echo "$*"; }
+
+restore_good() {
+    [[ -f "$CONF/good/sshd_config" ]] || return 1
+    cp -a "$CONF/good/sshd_config" "$SSHD_DIR/sshd_config"
+    rm -rf "$SSHD_DIR/sshd_config.d"
+    [[ -d "$CONF/good/sshd_config.d" ]] && cp -a "$CONF/good/sshd_config.d" "$SSHD_DIR/sshd_config.d"
+    sshd -t 2>/dev/null
+}
+
+if [[ -n "$SOCKET" ]]; then
+    systemctl is-active --quiet "$SOCKET" || { log "$SOCKET mati, dihidupkan lagi"; systemctl start "$SOCKET"; }
+fi
+
+if [[ -z "$SOCKET" ]] && ! systemctl is-active --quiet "$UNIT"; then
+    if ! sshd -t 2>/dev/null; then
+        log "konfigurasi sshd rusak, memulihkan konfigurasi valid terakhir"
+        restore_good || log "pemulihan konfigurasi gagal, cek manual (sshd -t)"
+    fi
+    systemctl reset-failed "$UNIT" 2>/dev/null
+    if systemctl start "$UNIT"; then log "$UNIT mati, berhasil dihidupkan lagi"; else log "$UNIT gagal dihidupkan"; fi
+    exit 0
+fi
+
+# aktif tetapi tidak mendengarkan di port
+if [[ -z "$SOCKET" ]]; then
+    for p in $PORTS; do
+        if ! ss -H -ltn "sport = :$p" 2>/dev/null | grep -q .; then
+            log "sshd tidak mendengarkan di port $p, restart"
+            systemctl restart "$UNIT"
+            exit 0
+        fi
+    done
+fi
+
+# simpan konfigurasi valid terbaru sebagai titik pemulihan
+if sshd -t 2>/dev/null && ! diff -rq "$SSHD_DIR/sshd_config" "$CONF/good/sshd_config" >/dev/null 2>&1; then
+    rm -rf "$CONF/good"; mkdir -p "$CONF/good"
+    cp -a "$SSHD_DIR/sshd_config" "$CONF/good/"
+    [[ -d "$SSHD_DIR/sshd_config.d" ]] && cp -a "$SSHD_DIR/sshd_config.d" "$CONF/good/"
+fi
+exit 0
+WSH
+sed -i "s|@CONF@|$CONF_DIR|g; s|@SSHD@|$SSHD_DIR|g" "$SBIN/ssh-guard-watch"
+chmod 755 "$SBIN/ssh-guard-watch"
+
+cat > "$SYSD_DIR/ssh-guard-watchdog.service" <<UNITW
+[Unit]
+Description=SSH Guard watchdog
+
+[Service]
+Type=oneshot
+ExecStart=$SBIN/ssh-guard-watch
+UNITW
+
+cat > "$SYSD_DIR/ssh-guard-watchdog.timer" <<'UNITT'
+[Unit]
+Description=SSH Guard watchdog (tiap 30 detik)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+UNITT
+
+systemctl daemon-reload
+systemctl enable ssh-guard-fw.service >/dev/null 2>&1 || true
+systemctl restart ssh-guard-fw.service || warn "firewall SSH gagal diterapkan (cek: journalctl -u ssh-guard-fw)."
+if [[ "$WATCHDOG" == 1 ]]; then
+    systemctl enable --now ssh-guard-watchdog.timer >/dev/null 2>&1 || warn "watchdog timer gagal diaktifkan."
+fi
+
+# ---------- 5. fail2ban ----------
+if command -v fail2ban-client >/dev/null; then
+    write_f2b
+    reload_f2b
+else
+    warn "fail2ban tidak terpasang: ban otomatis dilewati (firewall & sshd tetap aktif)."
+fi
+
+# salin diri agar perintah whitelist/unban/status/pause tersedia
+if [[ "$(readlink -f "$0" 2>/dev/null)" != "$(readlink -f "$SELF" 2>/dev/null)" ]]; then
+    install -m 755 "$0" "$SELF" 2>/dev/null || true
+fi
+
+echo
+echo "SSH Guard terpasang."
+echo "  Firewall : maks ${MAX_CONN} koneksi bersamaan & ${RATE_NEW}/menit koneksi baru per IP (port: $PORTS)"
+echo "  sshd     : MaxAuthTries 3, LoginGraceTime 20s, MaxStartups 10:30:40"
+echo "  fail2ban : ban setelah ${MAX_RETRY} gagal login dalam ${FINDTIME}s (ban bertambah lama untuk pelanggar berulang)"
+[[ "$WATCHDOG" == 1 ]] && echo "  Anti Kill: Restart=always + watchdog tiap 30 detik + pemulihan config otomatis"
+echo "  Backup   : $BACKUP"
+echo
+echo "Perintah: ssh-guard status | whitelist <IP> | unban <IP> | pause | resume"
+echo "PENTING : jangan tutup sesi SSH ini sebelum membuka sesi baru dan memastikan login masih bisa."
+RXMOD_ANTIKILL
+chown root:root "$CAPTCHA_DIR/antikill.sh"
+chmod 755 "$CAPTCHA_DIR/antikill.sh"
+
+# modul yang sudah terpasang manual tetap dianggap aktif (tidak dilepas diam-diam)
+python3 - "$GUARD_DIR/config.json" <<'RXSEED'
+import json, os, sys
+path = sys.argv[1]
+cfg = json.load(open(path))
+for key, mark in (("layer7", "/etc/nginx/conf.d/layer7-guard.conf"),
+                  ("layer4", "/etc/systemd/system/layer4-guard.service"),
+                  ("antiproxy", "/etc/nginx/conf.d/antiproxy.conf"),
+                  ("antikill", "/etc/ssh-guard/ssh-guard.conf")):
+    cfg.setdefault(key, os.path.exists(mark))
+with open(path, "w") as f:      # tulis di tempat: pemilik dan izin file tetap
+    json.dump(cfg, f)
+RXSEED
+
 printf '%s' "$PTERO/public" > "$GUARD_DIR/public_dir"
 chmod 644 "$GUARD_DIR/public_dir"
 
 if [[ "$GUARD_OK" -eq 1 ]]; then
 cat > "${GUARD_BIN}.new" <<'RXGUARDPY'
 #!/usr/bin/env python3
-# Rexzzy Guard - Anti DDoS V1/V2, Anti Kill, monitor IP & SSH (berjalan sebagai root).
+# Rexzzy Guard - CAPTCHA + monitor live (HTTP, jaringan, serangan, SSH, sistem). Berjalan sebagai root.
 # Panel (www-data) hanya menulis config.json dan queue.txt; semua perintah divalidasi di sini.
+import collections
 import fcntl
+import glob
+import grp
 import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -2915,35 +4916,35 @@ import sys
 import tempfile
 import time
 
-BASE = "/var/lib/rexzzy-guard"
+BASE = os.environ.get("RX_BASE", "/var/lib/rexzzy-guard")
 CFG_FILE = BASE + "/config.json"
 QUEUE_FILE = BASE + "/queue.txt"
 STATE_FILE = BASE + "/state.json"
 BANS_FILE = BASE + "/bans.json"
+TOTALS_FILE = BASE + "/totals.json"
+EVENTS_FILE = BASE + "/attacks.json"
 PUBLIC_FILE = BASE + "/public_dir"
+LOG_GLOB = os.environ.get("RX_LOG", "/var/log/nginx/rexzzy-access.log")
 CAPTCHA_SH = "/usr/local/share/rexzzy-guard/captcha.sh"
 CAPTCHA_MARK = b"REXZZY_CAPTCHA_V1"
 CH_RAW = "REXZZY_RAW"
-CH_IN = "REXZZY_GUARD"
-DROPIN = "rexzzy-antikill.conf"
 
-LOOP_SECONDS = 5
-BAN_SECONDS = 3600
-FLOOD_CONNS = 250      # V2: total koneksi TCP + flow UDP dari 1 IP
-FLOOD_SYN = 50         # V2: koneksi half-open dari 1 IP
-SUS_CONNS = 120        # penanda "mencurigakan" di monitor
+TICK = 2              # detik: penyegaran data live
+SCAN_EVERY = 6        # detik: pemindaian koneksi per IP
+HISTORY = 150         # titik grafik (150 x 2 dtk = 5 menit)
+SUS_CONNS = 120
 SUS_SYN = 25
-SSH_FAILS = 15         # V2: gagal login SSH dalam 10 menit
-SSH_WINDOW = 600
-
-WANT_UNITS = {"wings", "nginx", "mariadb", "mysql", "redis-server", "redis", "pteroq", "ssh", "sshd"}
-PRIVATE_NETS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"]
-
-LIMITS = {
-    1: {"syn": "400/sec", "syn_burst": "800", "web": 150, "wings": 80, "ssh": "6/min", "ssh_burst": "10"},
-    2: {"syn": "150/sec", "syn_burst": "300", "web": 60, "wings": 40, "ssh": "4/min", "ssh_burst": "6",
-        "udp": "4000/sec", "udp_burst": "8000", "icmp": "5/sec", "icmp_burst": "10"},
+SUS_RPM = 600         # request HTTP per IP per menit
+# ambang deteksi serangan: (waspada, diserang)
+THRESHOLDS = {
+    "rps": (50, 200, "request HTTP/detik"),
+    "pps": (5000, 20000, "paket masuk/detik"),
+    "syn": (50, 200, "koneksi half-open (SYN)"),
+    "udp_ps": (2000, 10000, "datagram UDP/detik"),
+    "mbps": (100, 400, "Mbit/detik masuk"),
 }
+WANT_UNITS = ["wings", "nginx", "mariadb", "mysql", "redis-server", "redis", "pteroq", "ssh", "sshd"]
+PRIVATE_NETS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"]
 
 
 def log(msg):
@@ -2971,25 +4972,36 @@ def read_json(path, default):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "r") as f:
-            raw = f.read(131072)
+            raw = f.read(1 << 20)
         value = json.loads(raw)
         return value if isinstance(value, type(default)) else default
     except Exception:  # noqa
         return default
 
 
-def write_atomic(path, obj, mode=0o644):
+def write_atomic(path, obj, mode=0o644, group=None):
     fd, tmp = tempfile.mkstemp(dir=BASE, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(obj, f)
+        if group is not None:
+            os.chown(tmp, -1, group)
         os.chmod(tmp, mode)
         os.replace(tmp, path)
-    except Exception:  # noqa
+    except Exception as e:  # noqa
+        log("gagal menulis %s: %s" % (path, e))
         try:
             os.unlink(tmp)
         except OSError:
             pass
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
 
 
 def parse_ip(value):
@@ -3002,11 +5014,8 @@ def parse_ip(value):
 
 def load_cfg():
     raw = read_json(CFG_FILE, {})
-    cfg = {}
-    for k in ("v1", "v2", "antikill", "proxy", "captcha"):
-        cfg[k] = bool(raw.get(k, False))
-    if cfg["v2"]:
-        cfg["v1"] = False
+    cfg = {k: bool(raw.get(k, False)) for k in ("proxy", "captcha")}
+    cfg["mods"] = {k: bool(raw[k]) for k in MODULES if k in raw}
     wl = set()
     for key in ("whitelist", "node_ips"):
         items = raw.get(key)
@@ -3020,58 +5029,213 @@ def load_cfg():
 
 
 def load_bans():
-    raw = read_json(BANS_FILE, {})
     bans = {}
-    for ip, b in raw.items():
-        if parse_ip(ip) is None or not isinstance(b, dict):
+    for ip, b in read_json(BANS_FILE, {}).items():
+        # hanya blokir manual; blokir otomatis sisa versi lama dibuang
+        if parse_ip(ip) is None or not isinstance(b, dict) or not b.get("manual"):
             continue
-        bans[ip] = {
-            "until": int(b.get("until", 0) or 0),
-            "reason": str(b.get("reason", ""))[:80],
-            "manual": bool(b.get("manual", False)),
-        }
+        bans[ip] = {"until": 0, "reason": str(b.get("reason", ""))[:80], "manual": True}
     return bans
 
 
-def save_bans(bans):
-    write_atomic(BANS_FILE, bans, 0o600)
+# ---------------------------------------------------------------- log HTTP (nginx)
+
+LINE_RE = re.compile(r'^(\S+) \[[^\]]*\] "([A-Z]{1,10}|-) ([^"]*)" (\d{3}) (\d+) (https?) "([^"]*)"')
+SELF_PATHS = ("/admin/anti-ddos/live", "/admin/anti-ddos/map-data", "/admin/rexzzy/map-data")
+SECRET_RE = re.compile(r"[A-Za-z0-9_\-=.]{32,}")
 
 
-# ---------------------------------------------------------------- jaringan
+class HttpWatch(object):
+    def __init__(self):
+        self.files = {}                       # path -> (inode, posisi)
+        self.window = collections.deque()     # (waktu, Counter dict) 60 detik terakhir
+        self.recent = collections.deque(maxlen=30)
+        self.first = True
+        self.found = False
+
+    def _read(self):
+        paths = glob.glob(LOG_GLOB)
+        self.found = bool(paths)
+        for path in paths:
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            ino, pos = self.files.get(path, (st.st_ino, st.st_size if self.first else 0))
+            if ino != st.st_ino or st.st_size < pos:
+                pos = 0
+            if st.st_size > pos:
+                try:
+                    with open(path, "rb") as f:
+                        f.seek(pos)
+                        data = f.read(16 << 20)
+                except OSError:
+                    continue
+                end = data.rfind(b"\n")
+                if end >= 0:
+                    pos += end + 1
+                    for line in data[:end].split(b"\n"):
+                        yield line.decode("utf-8", "replace")
+                elif len(data) > 65536:
+                    pos += len(data)
+            self.files[path] = (st.st_ino, pos)
+        self.first = False
+
+    def poll(self, now):
+        c = {k: collections.Counter() for k in ("n", "status", "method", "ip", "path", "ua")}
+        for line in self._read():
+            m = LINE_RE.match(line)
+            if not m:
+                continue
+            ip, method, path, status, size, scheme, ua = m.groups()
+            if path.split("?", 1)[0] in SELF_PATHS:
+                continue
+            path = SECRET_RE.sub("***", path.split("?", 1)[0])[:120]
+            code = int(status)
+            n = c["n"]
+            n["req"] += 1
+            n[scheme] += 1
+            n["bytes"] += int(size)
+            n["s%dxx" % (code // 100)] += 1
+            if code == 429:
+                n["s429"] += 1
+            if code == 403:
+                n["s403"] += 1
+            if "challenge.php" in path:
+                n["challenge"] += 1
+            c["status"][status] += 1
+            c["method"][method] += 1
+            c["ip"][ip] += 1
+            c["path"][path] += 1
+            c["ua"][ua[:100] or "-"] += 1
+            self.recent.appendleft({"t": now, "ip": ip, "m": method, "p": path, "s": code, "sc": scheme})
+        for k in ("ip", "path", "ua"):       # batasi memori saat flood dengan nilai acak
+            if len(c[k]) > 5000:
+                c[k] = collections.Counter(dict(c[k].most_common(1000)))
+        self.window.append((now, c))
+        while self.window and now - self.window[0][0] >= 60:
+            self.window.popleft()
+        return c["n"]
+
+    def minute(self, key):
+        total = collections.Counter()
+        for _t, c in self.window:
+            total.update(c[key])
+        return total
+
+
+# ---------------------------------------------------------------- penghitung jaringan
+
+def snmp(path):
+    out = {}
+    lines = read_text(path).splitlines()
+    for i in range(0, len(lines) - 1, 2):
+        head, vals = lines[i].split(), lines[i + 1].split()
+        if head and vals and head[0] == vals[0]:
+            for k, v in zip(head[1:], vals[1:]):
+                try:
+                    out[head[0][:-1] + "." + k] = int(v)
+                except ValueError:
+                    pass
+    return out
+
+
+def net_counters():
+    c = {"rx_bytes": 0, "rx_pkts": 0, "rx_drop": 0, "tx_bytes": 0, "tx_pkts": 0}
+    for line in read_text("/proc/net/dev").splitlines()[2:]:
+        name, _, data = line.partition(":")
+        name = name.strip()
+        if name == "lo" or name.startswith(("veth", "docker", "br-", "pterodactyl")):
+            continue
+        p = data.split()
+        if len(p) < 10:
+            continue
+        c["rx_bytes"] += int(p[0])
+        c["rx_pkts"] += int(p[1])
+        c["rx_drop"] += int(p[3])
+        c["tx_bytes"] += int(p[8])
+        c["tx_pkts"] += int(p[9])
+    s = snmp("/proc/net/snmp")
+    s.update(snmp("/proc/net/netstat"))
+    for out, key in (("tcp_in", "Tcp.InSegs"), ("tcp_new", "Tcp.PassiveOpens"), ("tcp_err", "Tcp.InErrs"),
+                     ("udp_in", "Udp.InDatagrams"), ("udp_noport", "Udp.NoPorts"), ("udp_err", "Udp.InErrors"),
+                     ("icmp_in", "Icmp.InMsgs"), ("syncookies", "TcpExt.SyncookiesSent"),
+                     ("listen_drop", "TcpExt.ListenDrops")):
+        c[out] = s.get(key, 0)
+    return c
+
+
+def tcp_states():
+    names = {"01": "established", "02": "syn_sent", "03": "syn_recv", "06": "time_wait", "08": "close_wait", "0A": "listen"}
+    out = {v: 0 for v in names.values()}
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in read_text(path).splitlines()[1:]:
+            p = line.split()
+            if len(p) > 3 and p[3] in names:
+                out[names[p[3]]] += 1
+    return out
+
+
+# ---------------------------------------------------------------- sistem
+
+class System(object):
+    def __init__(self):
+        self.cpu = None
+
+    def poll(self):
+        out = {"cpu": 0.0}
+        first = read_text("/proc/stat").split("\n", 1)[0].split()[1:9]
+        if first:
+            vals = [int(x) for x in first]
+            total, idle = sum(vals), vals[3] + vals[4]
+            if self.cpu and total > self.cpu[0]:
+                out["cpu"] = round(100.0 * (1 - float(idle - self.cpu[1]) / (total - self.cpu[0])), 1)
+            self.cpu = (total, idle)
+        mem = dict(re.findall(r"^(\w+):\s+(\d+)", read_text("/proc/meminfo"), re.M))
+        total = int(mem.get("MemTotal", 0))
+        out["ram"] = round(100.0 * (total - int(mem.get("MemAvailable", 0))) / total, 1) if total else 0
+        try:
+            d = shutil.disk_usage("/")
+            out["disk"] = round(100.0 * d.used / d.total, 1)
+        except OSError:
+            out["disk"] = 0
+        out["load"] = (read_text("/proc/loadavg").split() or ["0"])[:3]
+        out["uptime"] = int(float((read_text("/proc/uptime").split() or ["0"])[0]))
+        out["ct"] = int(read_text("/proc/sys/net/netfilter/nf_conntrack_count").strip() or 0)
+        out["ct_max"] = int(read_text("/proc/sys/net/netfilter/nf_conntrack_max").strip() or 0)
+        return out
+
+
+_units = {"t": 0, "list": []}
+
+
+def service_status():
+    if time.time() - _units["t"] >= 60:
+        r = run(["systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager"])
+        res = []
+        for line in r.stdout.splitlines():
+            p = line.split()
+            if len(p) < 2 or not p[0].endswith(".service") or p[1] != "enabled":
+                continue
+            base = p[0][:-8]
+            if base in WANT_UNITS or re.match(r"^php[0-9.]*-fpm$", base):
+                res.append(base)
+        _units["t"] = time.time()
+        _units["list"] = sorted(set(res))
+    units = _units["list"]
+    if not units:
+        return []
+    states = run(["systemctl", "is-active"] + [u + ".service" for u in units]).stdout.split()
+    return [{"name": u, "active": i < len(states) and states[i] in ("active", "activating")} for i, u in enumerate(units)]
+
+
+# ---------------------------------------------------------------- koneksi per IP
 
 def local_ips():
     ips = set(["127.0.0.1"])
-    r = run(["ip", "-4", "-o", "addr"])
-    for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)/", r.stdout):
+    for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)/", run(["ip", "-4", "-o", "addr"]).stdout):
         ips.add(m.group(1))
     return ips
-
-
-def detect_ports():
-    ssh = []
-    try:
-        with open("/etc/ssh/sshd_config") as f:
-            for line in f:
-                m = re.match(r"^\s*Port\s+(\d+)", line)
-                if m:
-                    ssh.append(int(m.group(1)))
-    except OSError:
-        pass
-    if not ssh:
-        ssh = [22]
-    wings = []
-    try:
-        with open("/etc/pterodactyl/config.yml") as f:
-            text = f.read()
-        for m in re.finditer(r"^\s{2}port:\s*(\d+)", text, re.M):
-            wings.append(int(m.group(1)))
-        for m in re.finditer(r"bind_port:\s*(\d+)", text):
-            wings.append(int(m.group(1)))
-    except OSError:
-        pass
-    if not wings:
-        wings = [8080, 2022]
-    return {"ssh": sorted(set(ssh))[:5], "wings": sorted(set(wings))[:5]}
 
 
 CT_RE = re.compile(r"^ipv4\s+\d+\s+(\w+)\s+\d+\s+\d+\s+(?:([A-Z_]+)\s+)?src=(\S+)\s+dst=(\S+)\s+sport=(\d+)\s+dport=(\d+)")
@@ -3097,14 +5261,12 @@ def hex_ip(h):
     return None
 
 
-def scan(local, proxy):
+def scan(local):
     """Hitung koneksi per IP sumber (IP publik saja)."""
     stats = {}
 
     def add(src, proto, state):
-        s = stats.get(src)
-        if s is None:
-            s = stats[src] = {"conns": 0, "syn": 0, "udp": 0}
+        s = stats.setdefault(src, {"conns": 0, "syn": 0, "udp": 0})
         if proto == "udp":
             s["udp"] += 1
         else:
@@ -3112,52 +5274,35 @@ def scan(local, proxy):
             if state in ("SYN_RECV", "SYN_SENT"):
                 s["syn"] += 1
 
-    if os.path.exists("/proc/net/nf_conntrack"):
-        try:
-            with open("/proc/net/nf_conntrack") as f:
-                for line in f:
-                    m = CT_RE.match(line)
-                    if not m:
+    try:
+        with open("/proc/net/nf_conntrack") as f:
+            for line in f:
+                m = CT_RE.match(line)
+                if not m:
+                    continue
+                proto, state, src = m.group(1), m.group(2), m.group(3)
+                if proto == "tcp":
+                    if state not in ("ESTABLISHED", "SYN_RECV", "SYN_SENT"):
                         continue
-                    proto, state, src, dst, sport, dport = m.groups()
-                    if proto == "tcp":
-                        if state not in ("ESTABLISHED", "SYN_RECV", "SYN_SENT"):
-                            continue
-                        if proxy and dport in ("80", "443"):
-                            continue
-                    elif proto != "udp":
-                        continue
-                    if src in local or not is_pub(src):
-                        continue
+                elif proto != "udp":
+                    continue
+                if src not in local and is_pub(src):
                     add(src, proto, state)
-            return stats
-        except OSError:
-            stats = {}
+        return stats
+    except OSError:
+        stats.clear()
 
-    # fallback: hanya koneksi yang berakhir di host (bukan container)
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-        try:
-            with open(path) as f:
-                lines = f.read().splitlines()[1:]
-        except OSError:
-            continue
-        for line in lines:
+        for line in read_text(path).splitlines()[1:]:
             p = line.split()
-            if len(p) < 4:
+            if len(p) < 4 or p[3] not in ("01", "03"):
                 continue
             try:
-                lport = int(p[1].split(":")[1], 16)
                 src = hex_ip(p[2].split(":")[0])
             except (ValueError, IndexError):
                 continue
-            if not src or src in local or not is_pub(src):
-                continue
-            if proxy and lport in (80, 443):
-                continue
-            if p[3] == "01":
-                add(src, "tcp", "ESTABLISHED")
-            elif p[3] == "03":
-                add(src, "tcp", "SYN_RECV")
+            if src and src not in local and is_pub(src):
+                add(src, "tcp", "ESTABLISHED" if p[3] == "01" else "SYN_RECV")
     return stats
 
 
@@ -3168,21 +5313,18 @@ WHO_RE = re.compile(r"^(\S+)\s+(\S+)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)
 
 def list_ssh():
     out = []
-    r = run(["who", "-u"])
-    for line in r.stdout.splitlines():
+    for line in run(["who", "-u"]).stdout.splitlines():
         m = WHO_RE.match(line)
         if not m:
             continue
         user, tty, since, _idle, pid, host = m.groups()
-        pid = int(pid)
         try:
-            with open("/proc/%d/cmdline" % pid, "rb") as f:
+            with open("/proc/%d/cmdline" % int(pid), "rb") as f:
                 cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore")
         except OSError:
             continue
-        if not cmd.startswith("sshd:"):
-            continue
-        out.append({"pid": pid, "user": user, "tty": tty, "since": since, "ip": host or "-"})
+        if cmd.startswith("sshd"):
+            out.append({"pid": int(pid), "user": user, "tty": tty, "since": since, "ip": host or "-"})
     return out
 
 
@@ -3209,40 +5351,26 @@ class AuthWatch(object):
         self.events = []
 
     def poll(self, now):
-        path = None
-        for p in ("/var/log/auth.log", "/var/log/secure"):
-            if os.path.exists(p):
-                path = p
-                break
+        path = next((p for p in ("/var/log/auth.log", "/var/log/secure") if os.path.exists(p)), None)
         if path:
             try:
                 size = os.path.getsize(path)
-            except OSError:
-                size = None
-            if size is not None:
                 if self.path != path or self.pos is None:
-                    self.path = path
-                    self.pos = size
+                    self.path, self.pos = path, size
                 else:
                     if size < self.pos:
                         self.pos = 0
                     if size > self.pos:
-                        try:
-                            with open(path, "rb") as f:
-                                f.seek(self.pos)
-                                data = f.read(min(size - self.pos, 1 << 20))
-                            self.pos += len(data)
-                            for m in self.RE.finditer(data.decode("utf-8", "ignore")):
-                                self.events.append((now, m.group(2)))
-                        except OSError:
-                            pass
-        self.events = [e for e in self.events if now - e[0] <= SSH_WINDOW]
-
-    def counts(self):
-        d = {}
-        for _t, ip in self.events:
-            d[ip] = d.get(ip, 0) + 1
-        return d
+                        with open(path, "rb") as f:
+                            f.seek(self.pos)
+                            data = f.read(min(size - self.pos, 1 << 20))
+                        self.pos += len(data)
+                        for m in self.RE.finditer(data.decode("utf-8", "ignore")):
+                            self.events.append((now, m.group(2)))
+            except OSError:
+                pass
+        self.events = [e for e in self.events if now - e[0] <= 600][-5000:]
+        return collections.Counter(ip for _t, ip in self.events)
 
 
 # ---------------------------------------------------------------- queue dari panel
@@ -3258,224 +5386,89 @@ def process_queue(bans, wl):
         if data:
             os.ftruncate(fd, 0)
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        os.close(fd)
 
     changed = False
     for line in data.splitlines()[:200]:
-        parts = line.strip().split()
+        parts = line.split()
         if not parts:
             continue
-        cmd = parts[0]
-        arg = parts[1] if len(parts) > 1 else ""
-        if cmd == "block":
-            ip = parse_ip(arg)
-            if ip and ip.is_global and str(ip) not in wl:
-                bans[str(ip)] = {"until": 0, "reason": "manual (panel)", "manual": True}
-                changed = True
-                log("blokir manual %s" % ip)
-        elif cmd == "unblock":
-            ip = parse_ip(arg)
-            if ip and str(ip) in bans:
-                del bans[str(ip)]
-                changed = True
-                log("buka blokir %s" % ip)
-        elif cmd == "unblockall":
-            if bans:
-                bans.clear()
-                changed = True
-                log("semua blokir dibuka")
+        cmd, arg = parts[0], parts[1] if len(parts) > 1 else ""
+        ip = parse_ip(arg)
+        if cmd == "block" and ip and ip.is_global and str(ip) not in wl:
+            bans[str(ip)] = {"until": 0, "reason": "manual (panel)", "manual": True}
+            changed = True
+        elif cmd == "unblock" and ip and str(ip) in bans:
+            del bans[str(ip)]
+            changed = True
+        elif cmd == "unblockall" and bans:
+            bans.clear()
+            changed = True
         elif cmd == "killssh" and arg.isdigit():
             kill_ssh(int(arg))
     return changed
 
 
-# ---------------------------------------------------------------- iptables
+# ---------------------------------------------------------------- iptables (hanya blokir manual)
 
-def ipt(args, table="filter"):
+def ipt(args, table="raw"):
     r = run(["iptables", "-w", "5", "-t", table] + args)
     return r.returncode == 0, (r.stderr or "").strip()
 
 
-def restore(table, lines):
-    text = "*%s\n%s\nCOMMIT\n" % (table, "\n".join(lines))
-    err = ""
-    for extra in (["-w", "5"], []):
-        r = run(["iptables-restore", "--noflush"] + extra, timeout=30, data=text)
-        if r.returncode == 0:
-            return True, ""
-        err = (r.stderr or "").strip()
-    return False, err
-
-
-def raw_lines(cfg, wl, bans, minimal=False):
-    c = CH_RAW
-    L = [":%s - [0:0]" % c, "-A %s -i lo -j RETURN" % c]
-    for n in PRIVATE_NETS:
-        L.append("-A %s -s %s -j RETURN" % (c, n))
-    for ip in sorted(wl):
-        L.append("-A %s -s %s -j RETURN" % (c, ip))
-    for ip in sorted(bans):
-        L.append("-A %s -s %s -j DROP" % (c, ip))
-    if minimal or not (cfg["v1"] or cfg["v2"]):
-        return L
-    lim = LIMITS[2 if cfg["v2"] else 1]
-    L.append("-A %s -p tcp --syn -m hashlimit --hashlimit-above %s --hashlimit-burst %s --hashlimit-mode srcip "
-             "--hashlimit-name rx_syn --hashlimit-htable-expire 10000 -j DROP" % (c, lim["syn"], lim["syn_burst"]))
-    if cfg["v2"]:
-        L.append("-A %s -p udp -m hashlimit --hashlimit-above %s --hashlimit-burst %s --hashlimit-mode srcip "
-                 "--hashlimit-name rx_udp --hashlimit-htable-expire 10000 -j DROP" % (c, lim["udp"], lim["udp_burst"]))
-        L.append("-A %s -p icmp --icmp-type echo-request -m hashlimit --hashlimit-above %s --hashlimit-burst %s "
-                 "--hashlimit-mode srcip --hashlimit-name rx_icmp --hashlimit-htable-expire 10000 -j DROP"
-                 % (c, lim["icmp"], lim["icmp_burst"]))
-    return L
-
-
-def in_lines(cfg, wl, ports, minimal=False):
-    c = CH_IN
-    L = [":%s - [0:0]" % c, "-A %s -i lo -j RETURN" % c]
-    for n in PRIVATE_NETS:
-        L.append("-A %s -s %s -j RETURN" % (c, n))
-    for ip in sorted(wl):
-        L.append("-A %s -s %s -j RETURN" % (c, ip))
-    if minimal or not (cfg["v1"] or cfg["v2"]):
-        return L
-    lim = LIMITS[2 if cfg["v2"] else 1]
-    L.append("-A %s -m conntrack --ctstate INVALID -j DROP" % c)
-    L.append("-A %s -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN" % c)
-    for p in ports["ssh"]:
-        L.append("-A %s -p tcp --dport %d --syn -m hashlimit --hashlimit-above %s --hashlimit-burst %s "
-                 "--hashlimit-mode srcip --hashlimit-name rx_ssh%d --hashlimit-htable-expire 120000 -j DROP"
-                 % (c, p, lim["ssh"], lim["ssh_burst"], p))
-    if not cfg["proxy"]:
-        L.append("-A %s -p tcp --syn -m multiport --dports 80,443 -m connlimit --connlimit-above %d "
-                 "--connlimit-mask 32 -j DROP" % (c, lim["web"]))
-    if ports["wings"]:
-        L.append("-A %s -p tcp --syn -m multiport --dports %s -m connlimit --connlimit-above %d "
-                 "--connlimit-mask 32 -j DROP" % (c, ",".join(str(x) for x in ports["wings"]), lim["wings"]))
-    return L
-
-
-def apply_rules(cfg, wl, bans, ports, rebuild):
-    errs = []
-    targets = (("raw", CH_RAW, "PREROUTING"), ("filter", CH_IN, "INPUT"))
-    for table, chain, parent in targets:
-        created, _ = ipt(["-N", chain], table)
-        if created:
-            rebuild = True
-        ok, _ = ipt(["-C", parent, "-j", chain], table)
+def apply_rules(wl, bans, rebuild):
+    created, _ = ipt(["-N", CH_RAW])
+    ok, _ = ipt(["-C", "PREROUTING", "-j", CH_RAW])
+    if not ok:
+        ok, e = ipt(["-I", "PREROUTING", "1", "-j", CH_RAW])
         if not ok:
-            ok2, e = ipt(["-I", parent, "1", "-j", chain], table)
-            rebuild = True
-            if not ok2:
-                errs.append("tidak bisa memasang chain %s: %s" % (chain, e[:80]))
-    if not rebuild:
-        return True, errs
-    all_ok = True
-    for table, build in (("raw", lambda m: raw_lines(cfg, wl, bans, m)), ("filter", lambda m: in_lines(cfg, wl, ports, m))):
-        ok, e = restore(table, build(False))
-        if not ok:
-            all_ok = False
-            errs.append("aturan tabel %s gagal (%s), memakai aturan minimal" % (table, e[:100]))
-            ok, e = restore(table, build(True))
-            if not ok:
-                errs.append("aturan minimal tabel %s juga gagal: %s" % (table, e[:100]))
-    return all_ok, errs
+            return False, ["tidak bisa memasang chain blokir: %s" % e[:80]]
+        rebuild = True
+    if not (rebuild or created):      # jangan reset penghitung DROP tanpa perubahan
+        return True, []
+    lines = [":%s - [0:0]" % CH_RAW, "-A %s -i lo -j RETURN" % CH_RAW]
+    lines += ["-A %s -s %s -j RETURN" % (CH_RAW, n) for n in PRIVATE_NETS + sorted(wl)]
+    lines += ["-A %s -s %s -j DROP" % (CH_RAW, ip) for ip in sorted(bans)]
+    r = run(["iptables-restore", "--noflush"], timeout=30, data="*raw\n%s\nCOMMIT\n" % "\n".join(lines))
+    if r.returncode != 0:
+        return False, ["aturan blokir gagal: %s" % (r.stderr or "").strip()[:100]]
+    return True, []
+
+
+def dropped_counters():
+    pkts = size = 0
+    for line in run(["iptables", "-w", "5", "-t", "raw", "-L", CH_RAW, "-v", "-x", "-n"]).stdout.splitlines():
+        p = line.split()
+        if len(p) > 3 and p[2] == "DROP":
+            pkts += int(p[0])
+            size += int(p[1])
+    return {"pkts": pkts, "bytes": size}
+
+
+def remove_chain(table, chain, parent):
+    for _ in range(10):
+        if not ipt(["-D", parent, "-j", chain], table)[0]:
+            break
+    ipt(["-F", chain], table)
+    ipt(["-X", chain], table)
 
 
 def cleanup():
-    for table, chain, parent in (("raw", CH_RAW, "PREROUTING"), ("filter", CH_IN, "INPUT")):
-        for _ in range(10):
-            ok, _e = ipt(["-D", parent, "-j", chain], table)
-            if not ok:
-                break
-        ipt(["-F", chain], table)
-        ipt(["-X", chain], table)
+    remove_chain("raw", CH_RAW, "PREROUTING")
+    remove_chain("filter", "REXZZY_GUARD", "INPUT")   # sisa V1/V2
 
 
-# ---------------------------------------------------------------- Anti Kill
-
-_units = {"t": 0, "list": []}
-
-
-def watch_units():
-    if time.time() - _units["t"] < 60:
-        return _units["list"]
-    r = run(["systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager"])
-    res = []
-    for line in r.stdout.splitlines():
-        p = line.split()
-        if len(p) < 2 or not p[0].endswith(".service") or p[1] != "enabled":
-            continue
-        base = p[0][:-8]
-        if base in WANT_UNITS or re.match(r"^php[0-9.]*-fpm$", base):
-            res.append(base)
-    _units["t"] = time.time()
-    _units["list"] = sorted(set(res))
-    return _units["list"]
-
-
-def antikill_dropins(units, on):
-    changed = False
-    for u in units:
-        d = "/etc/systemd/system/%s.service.d" % u
-        f = d + "/" + DROPIN
-        if on:
-            if not os.path.exists(f):
-                try:
-                    os.makedirs(d, exist_ok=True)
-                    with open(f, "w") as fh:
-                        fh.write("[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nRestart=always\nRestartSec=3\n")
-                    changed = True
-                except OSError as e:
-                    log("drop-in %s gagal: %s" % (u, e))
-        else:
-            if os.path.exists(f):
-                try:
-                    os.unlink(f)
-                    changed = True
-                    try:
-                        os.rmdir(d)
-                    except OSError:
-                        pass
-                except OSError:
-                    pass
-    if changed:
-        run(["systemctl", "daemon-reload"])
-    return changed
-
-
-def service_status(units):
-    if not units:
-        return []
-    r = run(["systemctl", "is-active"] + [u + ".service" for u in units])
-    states = r.stdout.split()
-    out = []
-    for i, u in enumerate(units):
-        st = states[i] if i < len(states) else "unknown"
-        out.append({"name": u, "active": st in ("active", "activating"), "state": st})
-    return out
-
-
-# ---------------------------------------------------------------- Captcha
+# ---------------------------------------------------------------- CAPTCHA
 
 _cap = {"t": 0, "err": ""}
 
 
 def public_dir():
-    p = ""
-    try:
-        with open(PUBLIC_FILE) as f:
-            p = f.read().strip()
-    except OSError:
-        pass
+    p = read_text(PUBLIC_FILE).strip()
     return p if p.startswith("/") and os.path.isdir(p) else "/var/www/pterodactyl/public"
 
 
 def captcha_files(pub):
-    """(terpasang/wrapper aktif, lengkap)"""
     try:
         with open(pub + "/index.php", "rb") as f:
             wrapped = CAPTCHA_MARK in f.read(4096)
@@ -3496,15 +5489,13 @@ def captcha_sync(want, now):
         return wrapped, _cap["err"]
     _cap["t"] = now
     if not os.path.isfile(CAPTCHA_SH):
-        _cap["err"] = "captcha.sh tidak ada di %s (taruh captcha.sh satu folder dengan pr17.sh lalu jalankan ulang pr17.sh)" % CAPTCHA_SH
+        _cap["err"] = "captcha.sh tidak ada di %s (taruh satu folder dengan pr17.sh lalu jalankan ulang)" % CAPTCHA_SH
         return wrapped, _cap["err"]
-    env = dict(os.environ)
-    env["RX_PUBLIC_DIR"] = pub
+    env = dict(os.environ, RX_PUBLIC_DIR=pub)
     r = run(["bash", CAPTCHA_SH, "install" if want else "uninstall"], timeout=60, env=env)
     wrapped, full = captcha_files(pub)
     if (full if want else not wrapped):
         _cap["err"] = ""
-        log("captcha %s" % ("dipasang" if want else "dilepas"))
         return wrapped, ""
     tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
     _cap["err"] = (tail[-1] if tail else "captcha.sh gagal")[:140]
@@ -3512,9 +5503,178 @@ def captcha_sync(want, now):
     return wrapped, _cap["err"]
 
 
+# ---------------------------------------------------------------- modul proteksi
+# Script modul dijalankan di latar belakang (satu per satu) agar monitor live tidak berhenti.
+
+MOD_DIR = "/usr/local/share/rexzzy-guard"
+MODULES = ("layer7", "layer4", "antiproxy", "antikill")
+MOD_MARK = {                      # file penanda: modul sedang terpasang
+    "layer7": "/etc/nginx/conf.d/layer7-guard.conf",
+    "layer4": "/etc/systemd/system/layer4-guard.service",
+    "antiproxy": "/etc/nginx/conf.d/antiproxy.conf",
+    "antikill": "/etc/ssh-guard/ssh-guard.conf",
+}
+DEFAULT_WL = ["114.10.134.224", "68.183.228.145", "168.144.129.131"]
+L4_CONF = "/etc/layer4.conf"
+AP_CONF = "/etc/antiproxy/config.json"
+MOD_TIMEOUT = 900
+_job = {}                         # name, want, proc, start
+_failed = {}                      # name -> (want, pesan)
+
+
+def mod_whitelist(cfg):
+    extra = sorted(ip for ip in cfg["wl"] if parse_ip(ip) and parse_ip(ip).is_global)
+    return list(dict.fromkeys(DEFAULT_WL + extra))
+
+
+def prepare_layer4(wl, proxy):
+    """Layer 4 membaca /etc/layer4.conf: gabungkan whitelist panel tanpa menghapus isi lama."""
+    text = read_text(L4_CONF) or "# Pengaturan Layer 4 (setelah diubah: systemctl restart layer4-guard)\n"
+    old = re.search(r'(?m)^WHITELIST="([^"]*)"', text)
+    merged = list(dict.fromkeys((old.group(1).split() if old else []) + wl))
+    for key, value in (("WHITELIST", " ".join(merged)), ("BEHIND_CLOUDFLARE", "1" if proxy else "0")):
+        line = '%s="%s"' % (key, value)
+        text, n = re.subn(r"(?m)^%s=.*$" % key, line, text)
+        if not n:
+            text = text.rstrip("\n") + "\n" + line + "\n"
+    with open(L4_CONF, "w") as f:
+        f.write(text)
+    os.chmod(L4_CONF, 0o600)
+
+
+def prepare_antiproxy(wl):
+    os.makedirs(os.path.dirname(AP_CONF), exist_ok=True)
+    data = read_json(AP_CONF, {})
+    data["whitelist"] = list(dict.fromkeys(data.get("whitelist", []) + wl))
+    with open(AP_CONF, "w") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(AP_CONF, 0o600)
+
+
+# Layer 4.sh tidak punya perintah uninstall, jadi pelepasannya dilakukan di sini
+L4_REMOVE = """
+systemctl disable --now layer4-update.timer >/dev/null 2>&1
+systemctl disable --now layer4-guard >/dev/null 2>&1
+bash "$1" stop || exit 1
+rm -f /etc/systemd/system/layer4-guard.service /etc/systemd/system/layer4-update.service \\
+      /etc/systemd/system/layer4-update.timer /usr/local/sbin/layer4-guard \\
+      /etc/sysctl.d/99-layer4.conf /etc/fail2ban/jail.d/layer4.conf
+systemctl daemon-reload
+command -v fail2ban-client >/dev/null && systemctl restart fail2ban
+exit 0
+"""
+
+
+def start_job(name, want, cfg):
+    script = "%s/%s.sh" % (MOD_DIR, name)
+    if not os.path.isfile(script):
+        _failed[name] = (want, "script %s tidak ada, jalankan ulang installer" % script)
+        return
+    wl = mod_whitelist(cfg)
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    if name in ("layer7", "antikill"):
+        env["WHITELIST"] = " ".join(wl)
+    if name == "layer7":
+        env["BEHIND_CLOUDFLARE"] = "1" if cfg["proxy"] else "0"
+    if want and name == "layer4":
+        prepare_layer4(wl, cfg["proxy"])
+    if want and name == "antiproxy":
+        prepare_antiproxy(wl)
+    cmd = ["bash", script, "install" if want else "uninstall"]
+    if name == "layer4" and not want:
+        cmd = ["bash", "-c", L4_REMOVE, "l4-remove", script]
+    with open("%s/mod-%s.log" % (BASE, name), "w") as out:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                env=env, start_new_session=True)
+    _job.update(name=name, want=want, proc=proc, start=time.time())
+    log("modul %s: %s dimulai" % (name, "install" if want else "uninstall"))
+
+
+def finish_job():
+    name, want, proc = _job["name"], _job["want"], _job["proc"]
+    code = proc.poll()
+    if code is None:
+        if time.time() - _job["start"] < MOD_TIMEOUT:
+            return
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        code = -9
+    if code != 0 or os.path.exists(MOD_MARK[name]) != want:
+        lines = read_text("%s/mod-%s.log" % (BASE, name)).strip().splitlines()
+        errs = [x for x in lines if "ERROR" in x]
+        msg = (errs or lines or ["gagal"])[-1][:140]
+        _failed[name] = (want, msg)
+        log("modul %s gagal: %s" % (name, msg))
+    else:
+        log("modul %s selesai" % name)
+    _job.clear()
+
+
+def modules_sync(cfg):
+    if _job:
+        finish_job()
+    for name, want in cfg["mods"].items():
+        if name in _failed and _failed[name][0] != want:
+            del _failed[name]              # tombol diubah: coba lagi
+        if _job or name in _failed or os.path.exists(MOD_MARK[name]) == want:
+            continue
+        try:
+            start_job(name, want, cfg)
+        except Exception as e:  # noqa
+            _failed[name] = (want, str(e)[:140])
+    out = {}
+    for name in MODULES:
+        busy = _job.get("name") == name or (name in cfg["mods"] and name not in _failed
+                                            and os.path.exists(MOD_MARK[name]) != cfg["mods"][name])
+        out[name] = {"installed": os.path.exists(MOD_MARK[name]), "busy": busy,
+                     "error": _failed.get(name, (None, ""))[1]}
+    return out
+
+
+# ---------------------------------------------------------------- deteksi serangan
+
+def assess(rates):
+    level, reasons = 0, []
+    for key, (warn, crit, label) in THRESHOLDS.items():
+        v = rates.get(key, 0)
+        if v >= warn:
+            level = max(level, 2 if v >= crit else 1)
+            reasons.append("%s: %d" % (label, v))
+    return level, reasons
+
+
+def attack_layers(rates, level):
+    """Layer 7 = banjir request HTTP; Layer 4 = banjir paket / SYN / UDP / bandwidth."""
+    if not level:
+        return []
+    idx = 1 if level == 2 else 0
+    hit = [k for k, v in THRESHOLDS.items() if rates.get(k, 0) >= v[idx]]
+    out = []
+    if "rps" in hit:
+        out.append("LAYER 7")
+    if any(k != "rps" for k in hit):
+        out.append("LAYER 4")
+    return out
+
+
 # ---------------------------------------------------------------- loop utama
 
-def main_loop():
+def panel_group():
+    try:
+        return os.stat(CFG_FILE).st_gid
+    except OSError:
+        try:
+            return grp.getgrnam("www-data").gr_gid
+        except KeyError:
+            return None
+
+
+def new_day(today):
+    return {"date": today, "req": 0, "http": 0, "https": 0, "bytes": 0, "s429": 0, "s403": 0, "s5xx": 0,
+            "challenge": 0, "rx_bytes": 0, "rx_pkts": 0, "tcp_new": 0, "udp_in": 0, "icmp_in": 0, "attacks": 0}
+
+
+def main_loop(max_ticks=0):
     os.makedirs(BASE, mode=0o755, exist_ok=True)
     stop = {"v": False}
 
@@ -3523,22 +5683,22 @@ def main_loop():
 
     signal.signal(signal.SIGTERM, handler)
     signal.signal(signal.SIGINT, handler)
+    remove_chain("filter", "REXZZY_GUARD", "INPUT")
 
     bans = load_bans()
-    auth = AuthWatch()
-    ports = detect_ports()
-    ports_t = time.time()
+    totals = read_json(TOTALS_FILE, {})
+    events = read_json(EVENTS_FILE, [])
+    if events and not events[0].get("end"):
+        events[0]["end"] = int(time.time())
+    http, auth, system = HttpWatch(), AuthWatch(), System()
+    history = collections.deque(maxlen=HISTORY)
+    prev = prev_t = None
     last_sig = None
-    last_apply = 0
-    last_restart = {}
-    ak_state = None
-    ak_t = 0
-    svc = []
-    svc_t = 0
-    cap_on = False
-    cap_err = ""
-    errors = []
-    rules_ok = True
+    last_apply = last_scan = last_slow = last_save = 0
+    stats, ssh, services, errors = {}, [], [], []
+    dropped = {"pkts": 0, "bytes": 0}
+    wl_all = set()
+    calm = ticks = 0
     log("Rexzzy Guard berjalan")
 
     while not stop["v"]:
@@ -3546,105 +5706,143 @@ def main_loop():
         now = int(t0)
         try:
             cfg = load_cfg()
-            local = local_ips()
-            wl_all = set(cfg["wl"]) | local
-            if t0 - ports_t > 60:
-                ports = detect_ports()
-                ports_t = t0
-
-            ssh = list_ssh()
-            changed = process_queue(bans, wl_all)
-
-            for ip in [i for i, b in bans.items() if b["until"] and b["until"] <= now]:
+            if now - last_slow >= 10:
+                wl_all = set(cfg["wl"]) | local_ips()
+                services = service_status()
+                dropped = dropped_counters()
+                last_slow = now
+            wl = wl_all | cfg["wl"]
+            changed = process_queue(bans, wl)
+            for ip in [i for i in bans if i in wl]:
                 del bans[ip]
                 changed = True
-            for ip in [i for i in bans if i in wl_all]:
-                del bans[ip]
-                changed = True
-
-            stats = scan(local, cfg["proxy"])
-            auth.poll(now)
-            fails = auth.counts()
-
-            if cfg["v2"]:
-                for ip, s in stats.items():
-                    if ip in bans or ip in wl_all:
-                        continue
-                    if s["conns"] + s["udp"] > FLOOD_CONNS or s["syn"] > FLOOD_SYN:
-                        bans[ip] = {"until": now + BAN_SECONDS, "manual": False,
-                                    "reason": "flood: %d koneksi, %d SYN, %d UDP" % (s["conns"], s["syn"], s["udp"])}
-                        changed = True
-                        log("auto-ban %s (flood)" % ip)
-                for ip, c in fails.items():
-                    pip = parse_ip(ip)
-                    if c >= SSH_FAILS and ip not in bans and ip not in wl_all and pip and pip.is_global:
-                        bans[ip] = {"until": now + BAN_SECONDS, "manual": False, "reason": "brute force SSH (%d gagal)" % c}
-                        changed = True
-                        log("auto-ban %s (ssh brute force)" % ip)
-
             if changed:
-                save_bans(bans)
-
-            sig = json.dumps([cfg["v1"], cfg["v2"], cfg["proxy"], sorted(wl_all), sorted(bans), ports], sort_keys=True)
+                write_atomic(BANS_FILE, bans, 0o600)
+            sig = json.dumps([sorted(wl), sorted(bans)])
             if sig != last_sig or now - last_apply >= 15:
-                rules_ok, errors = apply_rules(cfg, wl_all, bans, ports, sig != last_sig)
-                last_sig = sig
-                last_apply = now
+                _ok, errors = apply_rules(wl, bans, sig != last_sig)
+                last_sig, last_apply = sig, now
 
+            if now - last_scan >= SCAN_EVERY:
+                stats = scan(wl_all)
+                ssh = list_ssh()
+                last_scan = now
+            fails = auth.poll(now)
             cap_on, cap_err = captcha_sync(cfg["captcha"], now)
+            mods = modules_sync(cfg)
 
-            units = watch_units()
-            if ak_state != cfg["antikill"] or now - ak_t >= 60:
-                antikill_dropins(units, cfg["antikill"])
-                ak_state = cfg["antikill"]
-                ak_t = now
-            if now - svc_t >= 10:
-                svc = service_status(units)
-                svc_t = now
-                if cfg["antikill"]:
-                    for s in svc:
-                        if not s["active"] and now - last_restart.get(s["name"], 0) > 30:
-                            last_restart[s["name"]] = now
-                            r = run(["systemctl", "restart", s["name"] + ".service"], timeout=60)
-                            log("anti-kill: restart %s (%s)" % (s["name"], "ok" if r.returncode == 0 else "gagal"))
-
-            top = []
-            ordered = sorted(stats.items(), key=lambda kv: kv[1]["conns"] + kv[1]["udp"], reverse=True)[:15]
-            for ip, s in ordered:
-                top.append({
-                    "ip": ip, "conns": s["conns"], "syn": s["syn"], "udp": s["udp"],
-                    "wl": ip in wl_all,
-                    "sus": (s["conns"] + s["udp"]) >= SUS_CONNS or s["syn"] >= SUS_SYN,
-                })
-            total = {
-                "tcp": sum(s["conns"] for s in stats.values()),
-                "syn": sum(s["syn"] for s in stats.values()),
-                "udp": sum(s["udp"] for s in stats.values()),
-                "ips": len(stats),
+            n = http.poll(now)
+            net = net_counters()
+            states = tcp_states()
+            dt = max(t0 - prev_t, 0.001) if prev_t else TICK
+            diff = {k: max(net[k] - prev[k], 0) if prev else 0 for k in net}
+            prev, prev_t = net, t0
+            rates = {
+                "rps": round(n["req"] / dt, 1), "pps": int(diff["rx_pkts"] / dt), "tx_pps": int(diff["tx_pkts"] / dt),
+                "mbps": round(diff["rx_bytes"] * 8 / dt / 1e6, 2), "tx_mbps": round(diff["tx_bytes"] * 8 / dt / 1e6, 2),
+                "tcp_ps": int(diff["tcp_in"] / dt), "tcp_new_ps": int(diff["tcp_new"] / dt),
+                "udp_ps": int(diff["udp_in"] / dt), "icmp_ps": int(diff["icmp_in"] / dt),
+                "drop_ps": int(diff["rx_drop"] / dt), "syn": states["syn_recv"],
             }
-            fail_list = [{"ip": ip, "count": c} for ip, c in sorted(fails.items(), key=lambda kv: kv[1], reverse=True)[:10]]
+            history.append({"t": now, "rps": rates["rps"], "pps": rates["pps"], "mbps": rates["mbps"],
+                            "tx_mbps": rates["tx_mbps"], "udp": rates["udp_ps"], "syn": rates["syn"]})
 
+            today = time.strftime("%Y-%m-%d")
+            if totals.get("today", {}).get("date") != today:
+                totals["today"] = new_day(today)
+            totals.setdefault("since", now)
+            totals.setdefault("all", new_day(""))
+            add = {k: n[k] for k in ("req", "http", "https", "bytes", "s429", "s403", "s5xx", "challenge")}
+            add.update({k: diff[k] for k in ("rx_bytes", "rx_pkts", "tcp_new", "udp_in", "icmp_in")})
+            for bucket in (totals["today"], totals["all"]):
+                for k, v in add.items():
+                    bucket[k] = bucket.get(k, 0) + v
+
+            level, reasons = assess(rates)
+            current = events[0] if events and not events[0].get("end") else None
+            ip_min = http.minute("ip")
+            if level == 2:
+                calm = 0
+                if current is None:
+                    current = {"start": now, "end": 0, "peak_rps": 0, "peak_pps": 0, "peak_mbps": 0, "reason": "", "top_ip": "-"}
+                    events.insert(0, current)
+                    del events[50:]
+                    totals["today"]["attacks"] += 1
+                    totals["all"]["attacks"] += 1
+                current["reason"] = ", ".join(reasons)[:160]
+            if current is not None:
+                for key in ("rps", "pps", "mbps"):
+                    current["peak_" + key] = max(current["peak_" + key], rates[key])
+                if ip_min:
+                    current["top_ip"] = ip_min.most_common(1)[0][0]
+                if level < 2:
+                    calm += 1
+                    if calm * TICK >= 30:
+                        current["end"] = now
+
+            ips = set(ip for ip, _v in sorted(stats.items(), key=lambda kv: kv[1]["conns"] + kv[1]["udp"], reverse=True)[:30])
+            ips.update(ip for ip, _v in ip_min.most_common(30))
+            top = []
+            for ip in ips:
+                s = stats.get(ip, {"conns": 0, "syn": 0, "udp": 0})
+                rpm = ip_min.get(ip, 0)
+                public = is_pub(ip)
+                top.append({"ip": ip, "conns": s["conns"], "syn": s["syn"], "udp": s["udp"], "rpm": rpm,
+                            "wl": ip in wl, "public": public,
+                            "sus": public and ip not in wl and (s["conns"] + s["udp"] >= SUS_CONNS or s["syn"] >= SUS_SYN or rpm >= SUS_RPM)})
+            top.sort(key=lambda r: (r["sus"], r["rpm"] + r["conns"] + r["udp"]), reverse=True)
+
+            minute = http.minute("n")
+            span = [h["rps"] for h in history]
             write_atomic(STATE_FILE, {
                 "ts": now,
-                "mode": {"v1": cfg["v1"], "v2": cfg["v2"], "antikill": cfg["antikill"], "proxy": cfg["proxy"], "captcha": cfg["captcha"]},
+                "mode": {"captcha": cfg["captcha"], "proxy": cfg["proxy"]},
                 "captcha": {"installed": cap_on, "error": cap_err},
-                "top": top,
-                "total": total,
-                "bans": [{"ip": ip, "until": b["until"], "reason": b["reason"], "manual": b["manual"]}
-                         for ip, b in sorted(bans.items())],
+                "modules": mods,
+                "attack": {"level": level, "layers": attack_layers(rates, level), "reasons": reasons, "active": current is not None and not current.get("end")},
+                "events": events[:20],
+                "rates": rates,
+                "peak": {"rps": max(span), "pps": max(h["pps"] for h in history), "mbps": max(h["mbps"] for h in history)},
+                "history": list(history),
+                "totals": totals,
+                "net": net,
+                "states": states,
+                "dropped": dropped,
+                "system": system.poll(),
+                "http": {
+                    "log": http.found, "minute": dict(minute),
+                    "status": http.minute("status").most_common(12), "method": http.minute("method").most_common(8),
+                    "path": http.minute("path").most_common(10), "ua": http.minute("ua").most_common(10),
+                    "recent": list(http.recent),
+                },
+                "total": {"tcp": sum(s["conns"] for s in stats.values()), "syn": sum(s["syn"] for s in stats.values()),
+                          "udp": sum(s["udp"] for s in stats.values()), "ips": len(stats)},
+                "top": top[:20],
+                "bans": [{"ip": ip, "until": 0, "reason": b["reason"], "manual": True} for ip, b in sorted(bans.items())],
                 "ssh": ssh,
-                "ssh_fail": fail_list,
-                "services": svc,
-                "rules_ok": rules_ok,
-                "errors": (errors + (["CAPTCHA: " + cap_err] if cap_err else []))[:5],
-            })
+                "ssh_fail": [{"ip": ip, "count": c} for ip, c in fails.most_common(10)],
+                "services": services,
+                "rules_ok": not errors,
+                "errors": (errors + (["CAPTCHA: " + cap_err] if cap_err else [])
+                           + ["%s: %s" % (k, m["error"]) for k, m in mods.items() if m["error"]])[:5],
+            }, 0o640, panel_group())
+
+            if now - last_save >= 10:
+                write_atomic(TOTALS_FILE, totals, 0o600)
+                write_atomic(EVENTS_FILE, events, 0o600)
+                last_save = now
         except Exception as e:  # noqa
             log("error loop: %s" % e)
 
-        left = LOOP_SECONDS - (time.time() - t0)
+        ticks += 1
+        if max_ticks and ticks >= max_ticks:
+            break
+        left = TICK - (time.time() - t0)
         if left > 0:
             time.sleep(left)
 
+    write_atomic(TOTALS_FILE, totals, 0o600)
+    write_atomic(EVENTS_FILE, events, 0o600)
     log("Rexzzy Guard berhenti")
 
 
@@ -3653,7 +5851,7 @@ if __name__ == "__main__":
     if action == "cleanup":
         cleanup()
     elif action == "run":
-        main_loop()
+        main_loop(int(os.environ.get("RX_TICKS", "0")))
     else:
         print("pemakaian: rexzzy-guard [run|cleanup]")
         sys.exit(2)
@@ -3670,10 +5868,57 @@ RXGUARDPY
     fi
 fi
 
+# ---------- 1c5. Log akses nginx untuk monitor HTTP ----------
+if command -v nginx >/dev/null 2>&1; then
+    if ! python3 - "$PTERO/public" "$TS" <<'RXNGINX'
+import glob, os, re, shutil, subprocess, sys
+
+public, ts = sys.argv[1], sys.argv[2]
+fmt = "/etc/nginx/conf.d/rexzzy-log.conf"
+line = "access_log /var/log/nginx/rexzzy-access.log rexzzy;"
+files = set()
+for p in glob.glob("/etc/nginx/sites-enabled/*") + glob.glob("/etc/nginx/conf.d/*.conf"):
+    real = os.path.realpath(p)
+    if os.path.isfile(real) and public in open(real, errors="ignore").read():
+        files.add(real)
+if not files:
+    sys.exit("konfigurasi nginx panel tidak ditemukan")
+
+backup = {}
+had_fmt = os.path.exists(fmt)
+if not had_fmt:
+    with open(fmt, "w") as f:
+        f.write("log_format rexzzy '$remote_addr [$time_local] \"$request_method $request_uri\" $status '\n"
+                "                  '$body_bytes_sent $scheme \"$http_user_agent\"';\n")
+for path in files:
+    text = open(path).read()
+    if line in text:
+        continue
+    backup[path] = text
+    shutil.copy2(path, "/root/rexzzy-nginx-%s.%s.bak" % (os.path.basename(path), ts))
+    new = re.sub(r"(?m)^[ \t]*access_log[ \t]+off;[ \t]*\n", "", text)
+    new = re.sub(r"(?m)^([ \t]*server[ \t]*\{[ \t]*)$", lambda m: m.group(1) + "\n    " + line, new)
+    open(path, "w").write(new)
+
+if subprocess.run(["nginx", "-t"], capture_output=True).returncode != 0:
+    for path, text in backup.items():
+        open(path, "w").write(text)
+    if not had_fmt:
+        os.remove(fmt)
+    sys.exit("nginx -t gagal, konfigurasi dikembalikan")
+subprocess.run(["systemctl", "reload", "nginx"], check=False)
+RXNGINX
+    then
+        echo "PERINGATAN: log akses nginx belum aktif, angka HTTP di monitor akan nol."
+    fi
+else
+    echo "PERINGATAN: nginx tidak ditemukan, monitor HTTP tidak tersedia."
+fi
+
 if [[ "$GUARD_OK" -eq 1 ]]; then
 cat > "$GUARD_UNIT" <<'RXGUARDUNIT'
 [Unit]
-Description=Rexzzy Guard (Anti DDoS, Anti Kill, monitor IP & SSH)
+Description=Rexzzy Guard (CAPTCHA + monitor live)
 After=network-online.target
 Wants=network-online.target
 
@@ -3780,12 +6025,14 @@ RXCROUTES
 fi
 
 # ---------- 1e5. Route Anti DDoS ----------
-if ! grep -q "$GUARD_ROUTE_MARKER" "$ROUTES"; then
-    cp -a "$ROUTES" "${ROUTES}.bak.guard.${TS}"
-    cat >> "$ROUTES" <<'RXGROUTES'
+cp -a "$ROUTES" "${ROUTES}.bak.guard.${TS}"
+sed -i -e '/REXZZY_GUARD_ROUTES/d' -e '/^Route::.*RexzzyGuardController::class/d' "$ROUTES"
+cat >> "$ROUTES" <<'RXGROUTES'
 
 /* REXZZY_GUARD_ROUTES */
 Route::get('/anti-ddos', [\Pterodactyl\Http\Controllers\Admin\RexzzyGuardController::class, 'index'])->name('admin.guard');
+Route::get('/anti-ddos/live', [\Pterodactyl\Http\Controllers\Admin\RexzzyGuardController::class, 'live'])->name('admin.guard.live');
+Route::get('/anti-ddos/map-data', [\Pterodactyl\Http\Controllers\Admin\RexzzyGuardController::class, 'mapData'])->name('admin.guard.map');
 Route::post('/anti-ddos/toggle', [\Pterodactyl\Http\Controllers\Admin\RexzzyGuardController::class, 'toggle'])->name('admin.guard.toggle');
 Route::post('/anti-ddos/whitelist', [\Pterodactyl\Http\Controllers\Admin\RexzzyGuardController::class, 'addWhitelist'])->name('admin.guard.whitelist.add');
 Route::post('/anti-ddos/whitelist/remove', [\Pterodactyl\Http\Controllers\Admin\RexzzyGuardController::class, 'removeWhitelist'])->name('admin.guard.whitelist.remove');
@@ -3793,11 +6040,10 @@ Route::post('/anti-ddos/block', [\Pterodactyl\Http\Controllers\Admin\RexzzyGuard
 Route::post('/anti-ddos/unblock', [\Pterodactyl\Http\Controllers\Admin\RexzzyGuardController::class, 'unblock'])->name('admin.guard.unblock');
 Route::post('/anti-ddos/kill-ssh', [\Pterodactyl\Http\Controllers\Admin\RexzzyGuardController::class, 'killSsh'])->name('admin.guard.kill');
 RXGROUTES
-    if ! php -l "$ROUTES" >/dev/null 2>&1; then
-        cp -a "${ROUTES}.bak.guard.${TS}" "$ROUTES"
-        echo "ERROR: Syntax routes (Anti DDoS) tidak valid, file dikembalikan dari backup."
-        exit 1
-    fi
+if ! php -l "$ROUTES" >/dev/null 2>&1; then
+    cp -a "${ROUTES}.bak.guard.${TS}" "$ROUTES"
+    echo "ERROR: Syntax routes (Anti DDoS) tidak valid, file dikembalikan dari backup."
+    exit 1
 fi
 
 # ---------- 1f. Pasang theme ke wrapper (login + panel pengguna) ----------
@@ -4321,10 +6567,8 @@ echo "   Atur di: /admin/theme (menu Protect Setting, khusus admin ID 1)"
 echo "   Berlaku untuk: login, panel pengguna, dan admin"
 echo ""
 echo "⚡ ANTI DDOS: /admin/anti-ddos (khusus admin ID 1)"
-echo "   • ANTI DDOS V1  : proteksi ringan (limit koneksi, filter SYN, rate-limit SSH)"
-echo "   • ANTI DDOS V2  : mode ketat + blokir otomatis IP flood / brute force SSH"
-echo "   • ANTI KILL     : layanan penting otomatis hidup lagi jika di-kill"
-echo "   • CAPTCHA       : verifikasi captcha + anti flood (captcha.sh), white IP tetap verifikasi tapi tanpa rate limit/429"
+echo "   • CAPTCHA, ANTI DDOS LAYER 7, LAYER 4, ANTI PROXY, ANTI KILL SSH (tombol aktif/nonaktif)"
+echo "   • Monitor serangan live, peta serangan, whitelist, blokir IP"
 echo "   Layanan: systemctl status rexzzy-guard  (log: journalctl -u rexzzy-guard)"
 echo ""
 echo "🧰 TOOLS: /admin/tools (aktif/nonaktifkan tool dari halaman itu, khusus admin ID 1)"
@@ -4997,7 +7241,6 @@ def after_content(path, include):
 # urutan: yang disisipkan terakhir tampil paling atas
 after_content(tools, "@include('rexzzy.broadcast-form')")
 after_content(tools, "@include('rexzzy.tabs')")
-after_content(guard, "@include('rexzzy.map')")
 after_content(guard, "@include('rexzzy.tabs')")
 after_content(theme, "@include('rexzzy.tabs')")
 
