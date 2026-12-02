@@ -373,37 +373,193 @@ header('Content-Type: text/html; charset=utf-8');
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Just a moment...</title>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
+:root {
+    --bg: #04060a;
+    --card: rgba(13, 19, 33, 0.72);
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #f1f5f9;
+    --muted: #8b98ad;
+    --accent: #60a5fa;
+    --accent-2: #3b82f6;
+    --accent-3: #2563eb;
+    --violet: #818cf8;
+}
+
 * {
     margin: 0;
     padding: 0;
     box-sizing: border-box;
-    font-family: 'Inter', sans-serif;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+}
+
+html, body {
+    height: 100%;
 }
 
 body {
-    height: 100vh;
+    min-height: 100vh;
+    min-height: 100dvh; /* pas di tengah layar HP */
     display: flex;
     justify-content: center;
     align-items: center;
-    background: #05070b;
+    padding: 20px;
+    background: var(--bg);
+    position: relative;
+    overflow: hidden;
 }
 
+/* Ambient background */
+body::before,
+body::after {
+    content: "";
+    position: fixed;
+    border-radius: 50%;
+    filter: blur(120px);
+    z-index: 0;
+    pointer-events: none;
+}
+
+body::before {
+    width: 520px;
+    height: 520px;
+    top: -160px;
+    left: -120px;
+    background: radial-gradient(circle, rgba(59, 130, 246, 0.35), transparent 70%);
+    animation: float1 14s ease-in-out infinite alternate;
+}
+
+body::after {
+    width: 480px;
+    height: 480px;
+    bottom: -180px;
+    right: -120px;
+    background: radial-gradient(circle, rgba(129, 140, 248, 0.28), transparent 70%);
+    animation: float2 16s ease-in-out infinite alternate;
+}
+
+@keyframes float1 {
+    to { transform: translate(60px, 50px) scale(1.12); }
+}
+
+@keyframes float2 {
+    to { transform: translate(-50px, -60px) scale(1.1); }
+}
+
+.grid-bg {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    background-image:
+        linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+    background-size: 52px 52px;
+    -webkit-mask-image: radial-gradient(ellipse at center, #000 20%, transparent 72%);
+    mask-image: radial-gradient(ellipse at center, #000 20%, transparent 72%);
+    pointer-events: none;
+}
+
+.wrapper {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    max-width: 420px;
+    margin: auto; /* jaga tetap di tengah */
+    animation: rise 0.8s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes rise {
+    from { opacity: 0; transform: translateY(24px) scale(0.98); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* Card with gradient border */
 .recaptcha-box {
-    width: 390px;
-    padding: 18px;
-    border-radius: 22px;
-    backdrop-filter: blur(16px);
-    background: rgba(15, 23, 42, 0.75);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    box-shadow: 0 10px 50px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    position: relative;
+    width: 100%;
+    padding: 22px;
+    border-radius: 26px;
+    background: var(--card);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
+    backdrop-filter: blur(24px) saturate(140%);
+    border: 1px solid var(--border);
+    box-shadow:
+        0 30px 80px rgba(0, 0, 0, 0.6),
+        0 0 0 1px rgba(255, 255, 255, 0.02),
+        inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    overflow: hidden;
+}
+
+.recaptcha-box::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: linear-gradient(140deg, rgba(96, 165, 250, 0.55), rgba(255, 255, 255, 0.03) 35%, rgba(255, 255, 255, 0.03) 65%, rgba(129, 140, 248, 0.45));
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+}
+
+.recaptcha-box::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: -60%;
+    width: 50%;
+    height: 100%;
+    background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.045), transparent);
+    transform: skewX(-18deg);
+    animation: sheen 7s ease-in-out infinite;
+    pointer-events: none;
+}
+
+@keyframes sheen {
+    0%, 60% { left: -60%; }
+    100% { left: 140%; }
+}
+
+.header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 18px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #22c55e;
+    box-shadow: 0 0 10px rgba(34, 197, 94, 0.8);
+    animation: pulse 2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+    50% { opacity: 0.4; transform: scale(0.8); }
+}
+
+.header span {
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
 }
 
 .top {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 14px;
 }
 
 .left {
@@ -413,35 +569,41 @@ body {
 }
 
 .checkbox {
-    width: 38px;
-    height: 38px;
-    border-radius: 12px;
-    border: 2px solid rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.03);
+    width: 42px;
+    height: 42px;
+    flex-shrink: 0;
+    border-radius: 13px;
+    border: 1.5px solid rgba(255, 255, 255, 0.16);
+    background: linear-gradient(145deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.015));
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: 0.3s;
+    transition: all 0.35s cubic-bezier(0.16, 1, 0.3, 1);
     position: relative;
     overflow: hidden;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 4px 14px rgba(0, 0, 0, 0.35);
 }
 
 .checkbox:hover {
-    transform: scale(1.06);
-    border-color: #60a5fa;
-    box-shadow: 0 0 25px rgba(96, 165, 250, 0.25);
+    transform: translateY(-2px) scale(1.05);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px rgba(96, 165, 250, 0.12), 0 10px 28px rgba(96, 165, 250, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.checkbox:active {
+    transform: scale(0.96);
 }
 
 .checkbox.loading {
-    border-color: #60a5fa;
-    box-shadow: 0 0 30px rgba(59, 130, 246, 0.35), inset 0 0 20px rgba(59, 130, 246, 0.08);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px rgba(96, 165, 250, 0.1), 0 0 34px rgba(59, 130, 246, 0.4), inset 0 0 20px rgba(59, 130, 246, 0.1);
 }
 
 .checkbox.checked {
-    background: linear-gradient(135deg, #2563eb, #3b82f6);
-    border-color: #60a5fa;
-    box-shadow: 0 0 30px rgba(59, 130, 246, 0.55), inset 0 0 15px rgba(255, 255, 255, 0.15);
+    background: linear-gradient(135deg, var(--accent-3), var(--accent-2) 55%, var(--accent));
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.15), 0 8px 32px rgba(59, 130, 246, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.3);
 }
 
 .checkbox svg {
@@ -454,7 +616,7 @@ body {
     stroke-linejoin: round;
     opacity: 0;
     transform: scale(0.5);
-    transition: 0.3s;
+    transition: 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
     position: absolute;
 }
 
@@ -465,15 +627,15 @@ body {
 
 .spinner {
     position: absolute;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
-    border: 2px solid rgba(255, 255, 255, 0.12);
-    border-top: 2px solid #60a5fa;
-    border-right: 2px solid #2563eb;
+    border: 2.5px solid rgba(255, 255, 255, 0.1);
+    border-top: 2.5px solid var(--accent);
+    border-right: 2.5px solid var(--accent-3);
     opacity: 0;
     animation: spin 0.8s linear infinite;
-    box-shadow: 0 0 15px rgba(96, 165, 250, 0.45);
+    box-shadow: 0 0 16px rgba(96, 165, 250, 0.45);
 }
 
 .checkbox.loading .spinner {
@@ -494,61 +656,95 @@ body {
 }
 
 .main-text {
-    color: white;
-    font-size: 18px;
+    color: var(--text);
+    font-size: 17px;
     font-weight: 600;
+    letter-spacing: -0.01em;
 }
 
 .sub-text {
-    margin-top: 2px;
+    margin-top: 3px;
     font-size: 12px;
-    color: #94a3b8;
+    color: var(--muted);
+    letter-spacing: 0.01em;
 }
 
 .right {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
 }
 
 .logo-box {
-    width: 44px;
-    height: 44px;
-    border-radius: 14px;
+    width: 46px;
+    height: 46px;
+    border-radius: 15px;
     display: flex;
     justify-content: center;
     align-items: center;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: linear-gradient(145deg, rgba(96, 165, 250, 0.16), rgba(129, 140, 248, 0.06));
+    border: 1px solid rgba(96, 165, 250, 0.22);
+    box-shadow: 0 0 24px rgba(59, 130, 246, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
-.logo-box img {
-    width: 28px;
-    height: 28px;
-    filter: drop-shadow(0 0 6px rgba(255, 255, 255, 0.15));
+.logo-box svg {
+    filter: drop-shadow(0 0 6px rgba(96, 165, 250, 0.5));
 }
 
 .small {
-    font-size: 10px;
-    color: #94a3b8;
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
 }
 
 .error-message {
-    margin-top: 15px;
-    padding: 12px;
+    margin-top: 18px;
+    padding: 12px 14px;
     border-radius: 12px;
-    background: rgba(220, 38, 38, 0.15);
+    background: rgba(220, 38, 38, 0.12);
     border: 1px solid rgba(220, 38, 38, 0.3);
-    color: #ef4444;
-    font-size: 12px;
+    color: #f87171;
+    font-size: 12.5px;
+    font-weight: 500;
     text-align: center;
     display: none;
+    animation: fadeIn 0.35s ease both;
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(-6px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+.footer {
+    margin-top: 18px;
+    text-align: center;
+    font-size: 11px;
+    color: rgba(139, 152, 173, 0.65);
+    letter-spacing: 0.02em;
+}
+
+@media (max-width: 440px) {
+    .recaptcha-box { padding: 18px; border-radius: 22px; }
+    .main-text { font-size: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
 }
 </style>
 </head>
 <body>
+<div class="grid-bg"></div>
+<div class="wrapper">
 <div class="recaptcha-box">
+    <div class="header">
+        <div class="status-dot"></div>
+        <span>Secure connection</span>
+    </div>
     <div class="top">
         <div class="left">
             <div class="checkbox" id="check">
@@ -566,6 +762,7 @@ body {
         </div>
     </div>
     <div class="error-message" id="errorMsg"></div>
+</div>
 </div>
 <script>
 const check = document.getElementById("check");
